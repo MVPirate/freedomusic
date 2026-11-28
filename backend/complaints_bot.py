@@ -10,6 +10,7 @@ from pathlib import Path
 from aiogram import Dispatcher, F
 from aiogram.types import CallbackQuery, ForceReply, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from backend.display_title import display_title
 from backend import artist_import, complaints, database as db
 from backend.artist_import_bot import format_duration, is_admin_private
 from backend.moderation_store import REASONS
@@ -29,7 +30,7 @@ def keyboard(*rows):
 
 async def show_queue(message, after=0):
     rows = await complaints.queue(after)
-    buttons = [button(f"{row['title'][:44]} · {row['total']}", f"complaint:view:{row['id']}:0") for row in rows[:10]]
+    buttons = [button(f"{display_title(row['title'])[:44]} · {row['total']}", f"complaint:view:{row['id']}:0") for row in rows[:10]]
     if len(rows) > 10:
         buttons.append(button("Следующие треки →", f"complaint:list:{rows[9]['id']}"))
     if after:
@@ -44,10 +45,13 @@ async def show_track(message, track_id, after):
     reports = await complaints.details(track_id, after)
     if not track or not reports:
         raise ValueError("Открытых жалоб на этот трек больше нет.")
-    caption = f"<b>{escape(track['artist'][:140])} — {escape(track['title'][:180])}</b>"
+    caption = f"<b>{escape(track['artist'][:140])} — {escape(display_title(track['title'])[:180])}</b>"
     path = Path(track["file_path"] or "")
     if not after and path.is_file() and path.stat().st_size <= artist_import.MAX_AUDIO_BYTES:
-        await message.answer_audio(FSInputFile(path), caption=f"{caption}\nТекущая версия · {format_duration(track['duration'])}")
+        await message.answer_audio(
+            FSInputFile(path), caption=f"{caption}\nТекущая версия · {format_duration(track['duration'])}",
+            title=display_title(track["title"]), performer=track["artist"],
+        )
     lines = [caption]
     for report in reports[:4]:
         name = f"@{report['username']}" if report["username"] else f"Telegram ID {report['telegram_id']}"
@@ -116,7 +120,8 @@ async def receive_file(message: Message):
         token = await complaints.stage(track_id, revision, audio)
         saved = True
         await message.answer_audio(
-            FSInputFile(path), caption=f"Кандидат для трека #{track_id} · {format_duration(audio.duration)} · {audio.bitrate} кбит/с",
+            FSInputFile(path), title=display_title(track["title"]), performer=track["artist"],
+            caption=f"Кандидат для трека #{track_id} · {format_duration(audio.duration)} · {audio.bitrate} кбит/с",
             reply_markup=keyboard(button("Подтвердить замену", f"complaint:replace:{track_id}:{token}"),
                                   button("← К жалобе", f"complaint:view:{track_id}:0")),
         )

@@ -1,10 +1,12 @@
 """Shared SQLite schema and artist identity for the WebApp and catalog CLI."""
 import re
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 
 
 CATALOG_DB_PATH = Path(__file__).with_name("music_bot.db")
+AUTO_REVIEW_TOLERANCE_MS = 7000
 
 ARTIST_CATALOG_SCHEMA = """
     CREATE TABLE IF NOT EXISTS artist_catalog_bindings (
@@ -68,7 +70,10 @@ ARTIST_IMPORT_ITEMS_TABLE = """
         track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
         album_request_id INTEGER REFERENCES album_import_requests(id),
         compare_existing INTEGER NOT NULL DEFAULT 0,
-        reward INTEGER NOT NULL DEFAULT 0
+        reward INTEGER NOT NULL DEFAULT 0,
+        auto_review INTEGER NOT NULL DEFAULT 0,
+        auto_approved INTEGER NOT NULL DEFAULT 0,
+        audio_duration_ms INTEGER
     )
 """
 
@@ -79,6 +84,17 @@ ARTIST_IMPORT_SCHEMA = """
         paused INTEGER NOT NULL DEFAULT 0
     );
 """ + ARTIST_IMPORT_ITEMS_TABLE + ";"
+
+ARTIST_IMPORT_ALTERNATIVES_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS artist_import_alternatives (
+        item_id INTEGER PRIMARY KEY REFERENCES artist_import_items(id) ON DELETE CASCADE,
+        file_path TEXT NOT NULL,
+        source_url TEXT,
+        bitrate INTEGER NOT NULL,
+        duration INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL
+    );
+"""
 
 ARTIST_IMPORT_INDEXES = (
     """CREATE UNIQUE INDEX IF NOT EXISTS idx_artist_import_batch_recording
@@ -179,6 +195,56 @@ CREDIT_SEPARATOR = re.compile(
 
 def metadata_key(value: str | None) -> str:
     return " ".join(unicodedata.normalize("NFC", value or "").lower().split())
+
+
+_CONTENT_WARNING = re.compile(
+    r"\s*(?:\((?:explicit|с (?:использованием|содержанием) ненормативной лексики|ненормативная лексика)\)"
+    r"|\[(?:explicit|с (?:использованием|содержанием) ненормативной лексики|ненормативная лексика)\])$"
+)
+_VERSION_SUFFIX = re.compile(r"^(.*)\s*(?:\(([^()]+)\)|\[([^\[\]]+)\]|\s+[-–—]\s+([^()\[\]]+))$")
+_VERSION_MARKER = re.compile(
+    r"\b(?:radio edit|clean|clear|live|remix|ремикс|acoustic|акустическая версия|instrumental|remaster(?:ed)?|"
+    r"концертная версия)\b"
+)
+
+
+def requires_exact_metadata(title: str) -> bool:
+    suffix = _VERSION_SUFFIX.fullmatch(recording_title_key(title))
+    return bool(suffix and _VERSION_MARKER.search(next(label for label in suffix.groups()[1:] if label is not None)))
+
+
+def recording_title_key(title: str) -> str:
+    key = metadata_key(title)
+    while (clean := _CONTENT_WARNING.sub("", key)) != key:
+        key = clean
+    suffix = _VERSION_SUFFIX.fullmatch(key)
+    if suffix:
+        name, *labels = suffix.groups()
+        label = next(label for label in labels if label is not None)
+        if _VERSION_MARKER.search(label):
+            return f"{name.strip()} ({label.strip()})"
+    return key
+
+
+@dataclass
+class ArtistImportMatch:
+    artist: str
+    title: str
+    duration_ms: int | None
+    confirmed: bool = False
+
+    def matches(self, title: str, artist: str = "") -> bool:
+        expected = recording_title_key(self.title)
+        if artist_credit_keys(artist) == artist_credit_keys(self.artist) and recording_title_key(title) == expected:
+            return True
+        for separator in re.finditer(r"\s+[-–—]\s+", title):
+            if (artist_credit_keys(title[:separator.start()]) == artist_credit_keys(self.artist)
+                    and recording_title_key(title[separator.end():]) == expected):
+                return True
+        return False
+
+    def difference(self, seconds: float) -> float:
+        return abs(seconds * 1000 - self.duration_ms) if self.duration_ms and seconds else float("inf")
 
 
 def split_artist_credits(credit: str | None, confirmed_keys=()) -> list[str]:

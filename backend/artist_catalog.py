@@ -16,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import urlopen
 
 from backend.artist_catalog_store import (
+    recording_title_key,
     ARTIST_CATALOG_SCHEMA, CATALOG_DB_PATH, SAVE_RECORDING_SQL, SAVE_RELEASE_MEMBER_SQL,
     artist_credit_keys, matches_artist_page, metadata_key,
 )
@@ -350,13 +351,14 @@ class LocalTracks:
         # Substitute the operator-confirmed local name only for the bound ID.
         titles = {variant for title in title_variants(track.title, track.version)
                   for variant in title_variants(title, track.warning)}
+        title_keys = {recording_title_key(title) for title in titles}
         matches = []
         unknown_duration = False
         for row, other_id in candidates:
             if (other_id or row["id"] in self.bound_tracks or row["status"] != "approved"
                     or artist_credit_keys(row["artist"], protected_names) != expected_credit):
                 continue
-            if metadata_key(row["title"]) not in titles:
+            if recording_title_key(row["title"]) not in title_keys:
                 continue
             duration = row["duration"]
             if not track.duration_ms or not isinstance(duration, (int, float)) or duration <= 0:

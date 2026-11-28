@@ -60,6 +60,7 @@ from backend.database import (
     get_artist_cover, set_artist_cover, get_playlist_market_preview, set_playlist_preview_tracks,
     init_mini_app_schema, set_public_username,
 )
+from backend.display_title import display_title
 from backend.import_messages import PLAYLIST_IMPORT_INSTRUCTIONS
 from backend import playlist_sync
 from backend import album_import
@@ -165,13 +166,16 @@ async def api_get_stream_url(track_id: int, request: Request, response: Response
         
     track = await get_track_by_id(track_id, approved_only=True)
     if not track:
-        return {"error": "Трек не найден или на модерации"}
+        raise HTTPException(404, "Трек не найден или на модерации", headers={"Cache-Control": "private, no-store"})
         
-    file_path = Path(track["file_path"])
-    if not file_path.exists(): return {"error": "Файл утерян"}
+    if not track["file_path"] or not Path(track["file_path"]).is_file():
+        raise HTTPException(404, "Файл утерян", headers={"Cache-Control": "private, no-store"})
         
     token = generate_stream_token(track_id, int(user["id"]))
-    return {"url": f"/api/stream/{track_id}?{token}"}
+    return {
+        "url": f"/api/stream/{track_id}?{token}",
+        "track": {key: track[key] for key in ("id", "artist", "title", "duration")},
+    }
 
 @app.get("/api/stream/{track_id}")
 async def api_stream(track_id: int, request: Request):
@@ -235,6 +239,7 @@ async def get_profile(request: Request):
         "active_theme": user.get("active_theme", "dark"),
         "unlocked_themes": unlocked,
         "loop_playlist": bool(user.get("loop_playlist", 0)),
+        "play_next_collection": bool(user.get("play_next_collection", 0)),
         "decorations": decorations,
         "is_admin": user["telegram_id"] == ADMIN_ID
     }
@@ -430,7 +435,7 @@ async def api_get_artist_album(album_id: str, request: Request, response: Respon
     available = await artist_stream_tracks([
         {"id": row["id"], "title": row["local_title"], "artist": row["local_artist"],
          "quality_status": row["quality_status"]}
-        for row in rows if row["id"] is not None
+        for row in rows if row["id"] is not None and row["file_path"] and Path(row["file_path"]).is_file()
     ], request, response)
     by_id = {track["id"]: track for track in available}
     album["tracks"] = [
@@ -483,7 +488,7 @@ async def api_download(track_id: int, request: Request):
         return {"error": "Трек не найден или на модерации"}
             
     quality = track["quality_status"] if track["quality_status"] != 'none' else 'Verified'
-    caption = f"🎵 {esc(track['artist'])} — {esc(track['title'])}\n⭐ Качество: {esc(str(quality))}"
+    caption = f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}\n⭐ Качество: {esc(str(quality))}"
     
     if track.get("file_id"):
         # Если файл уже в кеше, обложку прикрепить нельзя
@@ -491,7 +496,7 @@ async def api_download(track_id: int, request: Request):
             chat_id=tg_id,
             audio=track["file_id"],
             caption=caption,
-            title=track["title"],
+            title=display_title(track["title"]),
             performer=track["artist"]
         )
     else:
@@ -508,7 +513,7 @@ async def api_download(track_id: int, request: Request):
             audio=FSInputFile(file_path),
             thumbnail=thumbnail, # <--- ГЛАВНАЯ МАГИЯ
             caption=caption,
-            title=track["title"],
+            title=display_title(track["title"]),
             performer=track["artist"]
         )
         
@@ -704,13 +709,13 @@ async def api_add_to_playlist(playlist_id: int, request: Request, pl: dict = Dep
 
 @app.get("/api/playlists/{playlist_id}")
 async def api_get_playlist_tracks(playlist_id: int, response: Response, pl: dict = Depends(owned_playlist)):
-    tracks = await get_playlist_tracks(pl["id"])
+    tracks = [track for track in await get_playlist_tracks(pl["id"])
+              if track["file_path"] and Path(track["file_path"]).is_file()]
     preview = await playlist_trailer_source(await get_playlist_market_preview(playlist_id))
     mode = market_preview_mode(preview)
     selected = json.loads(preview["preview_ids"] or "[]") if preview else []
     available = {
-        track["id"] for track in tracks
-        if track["id"] in selected and track["file_path"] and Path(track["file_path"]).is_file()
+        track["id"] for track in tracks if track["id"] in selected
     }
     return {
         "tracks": add_stream_links(tracks, {"id": pl["user_id"]}, response),
@@ -1034,8 +1039,10 @@ async def api_update_settings(request: Request):
     data = await request.json()
     active_theme = data.get("active_theme")
     loop_playlist = data.get("loop_playlist")
-    
-    await update_user_settings(int(user["id"]), active_theme, loop_playlist)
+    play_next_collection = data.get("play_next_collection")
+    if any(value is not None and not isinstance(value, bool) for value in (loop_playlist, play_next_collection)):
+        raise HTTPException(422, "Настройки воспроизведения должны быть логическими значениями.")
+    await update_user_settings(int(user["id"]), active_theme, loop_playlist, play_next_collection)
     return {"ok": True}
 
 @app.post("/api/themes/buy")

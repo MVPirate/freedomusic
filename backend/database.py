@@ -16,7 +16,8 @@ import aiosqlite
 
 from backend.artist_catalog_store import (
     APPROVED_RECORDING_SQL, ARTIST_CATALOG_SCHEMA, ARTIST_IMPORT_INDEXES, ARTIST_IMPORT_ITEMS_TABLE,
-    ARTIST_IMPORT_SCHEMA, BIND_RECORDING_SQL, CATALOG_DB_PATH, RECORDING_SCHEMA, SAVE_RECORDING_SQL,
+    ARTIST_IMPORT_ALTERNATIVES_SCHEMA, ARTIST_IMPORT_SCHEMA, BIND_RECORDING_SQL, CATALOG_DB_PATH, RECORDING_SCHEMA,
+    SAVE_RECORDING_SQL,
     SAVE_RELEASE_MEMBER_SQL, artist_credit_keys, metadata_key, matches_artist_page, split_artist_credits,
 )
 from backend.config import ADMIN_ID
@@ -196,6 +197,10 @@ async def init_mini_app_schema() -> None:
         await conn.executescript(ARTIST_IMPORT_SCHEMA)
         await conn.executescript(MODERATION_SCHEMA)
         await conn.execute("BEGIN IMMEDIATE")
+        async with conn.execute("PRAGMA table_info(users)") as cursor:
+            user_columns = {row["name"] for row in await cursor.fetchall()}
+        if user_columns and "play_next_collection" not in user_columns:
+            await conn.execute("ALTER TABLE users ADD COLUMN play_next_collection BOOLEAN NOT NULL DEFAULT 0")
         async with conn.execute("PRAGMA table_info(artist_import_items)") as cursor:
             columns = [row["name"] for row in await cursor.fetchall()]
         if "album_request_id" not in columns:
@@ -206,6 +211,15 @@ async def init_mini_app_schema() -> None:
                 f"INSERT INTO artist_import_items ({copied}) SELECT {copied} FROM artist_import_items_old"
             )
             await conn.execute("DROP TABLE artist_import_items_old")
+        else:
+            for name, definition in (
+                ("auto_review", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_approved", "INTEGER NOT NULL DEFAULT 0"),
+                ("audio_duration_ms", "INTEGER"),
+            ):
+                if name not in columns:
+                    await conn.execute(f"ALTER TABLE artist_import_items ADD COLUMN {name} {definition}")
+        await conn.execute(ARTIST_IMPORT_ALTERNATIVES_SCHEMA)
         for index in ARTIST_IMPORT_INDEXES:
             await conn.execute(index)
         await conn.execute("""
@@ -220,6 +234,7 @@ async def init_mini_app_schema() -> None:
             SET state = 'existing', track_id = y.track_id, attempt = i.attempt + 1, lease_until = 0, issue = NULL
             FROM yandex_recordings y JOIN tracks t ON t.id = y.track_id AND t.status = 'approved'
             WHERE i.source_id = y.source_id AND i.state = 'rejected' AND i.album_request_id IS NULL
+              AND i.auto_review = 0
         """)
         for table in ("tracks", "telegram_topic_tracks"):
             async with conn.execute(f"PRAGMA table_info({table})") as cursor:
@@ -758,7 +773,7 @@ async def _bind_import_recording(conn, source_id, track_id):
     await conn.execute("""
         UPDATE artist_import_items SET state = 'existing', track_id = ?, attempt = attempt + 1,
             lease_until = 0, issue = NULL
-        WHERE source_id = ? AND compare_existing = 0
+        WHERE source_id = ? AND compare_existing = 0 AND auto_review = 0
             AND (state IN ('queued', 'searching', 'missing') OR (state = 'rejected' AND album_request_id IS NULL))
     """, (track_id, source_id))
 
@@ -1300,7 +1315,7 @@ async def get_user_playlists(user_id: int, exclude_track_id: int = None) -> list
                 LEFT JOIN users orig_u ON orig_p.user_id = orig_u.id
                 WHERE p.user_id = ? AND p.is_system = 0
                   AND p.id NOT IN (SELECT playlist_id FROM playlist_tracks WHERE track_id = ?)
-                GROUP BY p.id
+                GROUP BY p.id ORDER BY p.id
             """
             async with conn.execute(query, (user_id, exclude_track_id)) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
@@ -1313,7 +1328,7 @@ async def get_user_playlists(user_id: int, exclude_track_id: int = None) -> list
                 LEFT JOIN user_playlists orig_p ON p.original_playlist_id = orig_p.id 
                 LEFT JOIN users orig_u ON orig_p.user_id = orig_u.id
                 WHERE p.user_id = ? AND p.is_system = 0
-                GROUP BY p.id
+                GROUP BY p.id ORDER BY p.id
             """
             async with conn.execute(query, (user_id,)) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
@@ -1357,7 +1372,7 @@ async def get_playlist_tracks(playlist_id: int) -> list[dict[str, Any]]:
                FROM playlist_tracks pt 
                JOIN tracks t ON pt.track_id = t.id 
                WHERE pt.playlist_id = ? AND t.status = 'approved'
-               ORDER BY pt.position ASC, pt.added_at DESC""", (playlist_id,)) as cursor:
+               ORDER BY pt.position ASC, pt.added_at DESC, pt.id DESC""", (playlist_id,)) as cursor:
             return [dict(row) for row in await cursor.fetchall()]
 
 async def set_playlist_price(playlist_id: int, price: int) -> bool:
@@ -2037,7 +2052,7 @@ async def get_artist_album(artist_name: str, album_id: str) -> dict | None:
             return None
         async with conn.execute(
             """SELECT e.disc, e.position, e.title, e.artist, e.duration_ms,
-                      t.id, t.title AS local_title, t.artist AS local_artist, t.quality_status
+                      t.id, t.title AS local_title, t.artist AS local_artist, t.quality_status, t.file_path
                FROM artist_catalog_tracks e
                LEFT JOIN tracks t ON t.id = e.track_id AND t.status = 'approved'
                WHERE e.artist_key = ? AND e.album_id = ?
@@ -2068,12 +2083,21 @@ async def get_tracks_without_file_id() -> list[dict[str, Any]]:
         ) as cursor:
             return [dict(row) for row in await cursor.fetchall()]
 
-async def update_user_settings(user_id: int, active_theme: str = None, loop_playlist: bool = None) -> None:
+async def update_user_settings(user_id: int, active_theme: str = None, loop_playlist: bool = None,
+                               play_next_collection: bool = None) -> None:
     async with get_db() as conn:
         if active_theme is not None:
             await conn.execute("UPDATE users SET active_theme = ? WHERE id = ?", (active_theme, user_id))
-        if loop_playlist is not None:
-            await conn.execute("UPDATE users SET loop_playlist = ? WHERE id = ?", (1 if loop_playlist else 0, user_id))
+        if loop_playlist:
+            play_next_collection = False
+        elif play_next_collection:
+            loop_playlist = False
+        if loop_playlist is not None or play_next_collection is not None:
+            await conn.execute(
+                """UPDATE users SET loop_playlist = COALESCE(?, loop_playlist),
+                   play_next_collection = COALESCE(?, play_next_collection) WHERE id = ?""",
+                (loop_playlist, play_next_collection, user_id),
+            )
         await conn.commit()
 
 async def buy_theme(user_id: int, theme_name: str, price: int) -> dict:
@@ -2226,6 +2250,12 @@ async def get_admin_stats() -> dict:
         # 3. Треки на модерации (pending)
         async with conn.execute("SELECT COUNT(*) FROM tracks WHERE status = 'pending'") as c:
             stats["pending_tracks"] = (await c.fetchone())[0]
+        async with conn.execute("""
+            SELECT COUNT(*) FROM artist_import_items
+            WHERE state IN ('found', 'missing')
+        """) as c:
+            stats["pending_artist_import_tracks"] = (await c.fetchone())[0]
+
             
         # 4. Пользователи за сутки (DAU)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")

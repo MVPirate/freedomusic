@@ -8,6 +8,7 @@ from collections import defaultdict
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, FSInputFile
 
+from backend.display_title import display_title
 from backend.database import (
     TOPIC_LEASE_SECONDS, TopicClaimLost, add_topic_track, claim_topic_purges, claim_topics, drop_topic_track,
     finish_topic, finish_topic_purge, get_db, get_topic_sync_snapshot, renew_topic_claim, retry_topic,
@@ -189,7 +190,7 @@ async def send_track(bot, chat_id: int, thread_id: int, track: dict, check_claim
         await check_claim()
         return await bot.send_audio(
             chat_id=chat_id, message_thread_id=thread_id, audio=audio, thumbnail=thumbnail,
-            title=track["title"], performer=track["artist"], disable_notification=True,
+            title=display_title(track["title"]), performer=track["artist"], disable_notification=True,
             duration=int(track["duration"] or 0),
         )
 

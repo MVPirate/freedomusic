@@ -16,11 +16,13 @@ from urllib.parse import urlsplit
 
 # Общие функции очистки/сравнения названий, проверки версий и длительности живут в hitmo_parser.py
 try:
+    from .artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
     from .hitmo_parser import (
         split_artists, clean_title, build_search_queries, match_track, norm, download_from_hitmo,
         duration_ok, mp3_length, has_bad_marker, has_censored_label,
     )
 except ImportError:  # модуль запущен не как пакет (backend/ добавлен в sys.path)
+    from artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
     from hitmo_parser import (
         split_artists, clean_title, build_search_queries, match_track, norm, download_from_hitmo,
         duration_ok, mp3_length, has_bad_marker, has_censored_label,
@@ -224,40 +226,91 @@ def _sc_public_url(url: str) -> bool:
     return is_soundcloud_url(url) and urlsplit(url).hostname in {"soundcloud.com", "www.soundcloud.com"}
 
 
-def _iter_matches(artist: str, title: str, duration: int, prefer_uncensored=False) -> Iterator[str]:
+def _sc_track_artist(info: dict) -> str:
+    names = info.get("artists")
+    if isinstance(names, list) and names and all(isinstance(name, str) for name in names):
+        return ", ".join(names)
+    return info.get("artist") or info.get("uploader") or ""
+
+
+def _sc_trusted_page(artist: str) -> tuple[str | None, str]:
+    if TRUSTED_FILE.exists():
+        try:
+            with TRUSTED_FILE.open(encoding="utf-8-sig") as file:
+                trusted = {name.lower(): url for name, url in json.load(file).items()}
+            for name in [artist] + split_artists(artist):
+                if name.lower() in trusted:
+                    return trusted[name.lower()], name
+        except Exception as exc:
+            logger.error("Ошибка чтения белого списка: %s", exc)
+    return None, ""
+
+
+def check_soundcloud_metadata(url: str, match) -> bool | None:
+    if not _sc_public_url(url):
+        return False
+    try:
+        with yt_dlp.YoutubeDL({
+            "quiet": True, "noplaylist": True, "skip_download": True,
+            "ignore_no_formats_error": True, "socket_timeout": 8, "retries": 0, "extractor_retries": 0,
+        }) as downloader:
+            info = downloader.extract_info(url, download=False, process=False)
+    except yt_dlp.utils.DownloadError:
+        return None
+    if not info or not info.get("title") or info.get("_type") in {"playlist", "multi_video", "url", "url_transparent"}:
+        return None
+    if not is_soundcloud_url(info.get("webpage_url") or url):
+        return False
+    label = info["title"]
+    if has_censored_label(label, match.title) or has_bad_marker(label, match.title):
+        return False
+    if match.matches(label, _sc_track_artist(info)):
+        return True
+    trusted_url, trusted_artist = _sc_trusted_page(match.artist)
+    uploader_url = info.get("uploader_url") or ""
+    return bool(trusted_url and _sc_public_url(trusted_url) and
+                uploader_url.rstrip("/").casefold() == trusted_url.rstrip("/").casefold() and
+                match.matches(label, trusted_artist))
+
+
+def _iter_matches(artist: str, title: str, duration: int, prefer_uncensored=False,
+                  *, candidate_match=None, evidence=None) -> Iterator[str]:
     """Перебирает подходящие ссылки, запрашивая следующий источник только при необходимости."""
     seen: set[str] = set()
 
-    def match_entries(entries: list[dict], check_artist: bool = True) -> Iterator[str]:
+    def match_entries(entries: list[dict], check_artist: bool = True, trusted_artist: str = "") -> Iterator[str]:
+        ranked = []
         for entry in entries:
             webpage = entry.get('webpage_url') or ''
             url = webpage if _sc_public_url(webpage) else entry.get('url')
             allow_short = prefer_uncensored and 0 < duration < 60
-            if not url or url in seen or not _sc_candidate_ok(entry, artist, title, duration, check_artist, allow_short):
+            if not url or url in seen:
                 continue
-            if prefer_uncensored and (not is_soundcloud_url(url) or has_censored_label(entry["title"], title)):
+            label = entry.get("title") or ""
+            exact = bool(candidate_match and candidate_match.matches(
+                label, trusted_artist or _sc_track_artist(entry),
+            ))
+            duration_filter = 0 if candidate_match else duration
+            if not exact and not _sc_candidate_ok(entry, artist, title, duration_filter, check_artist, allow_short):
+                continue
+            if prefer_uncensored and (not is_soundcloud_url(url) or has_censored_label(label, title)):
                 continue
             seen.add(url)
+            if candidate_match is None:
+                yield url
+            else:
+                evidence[url] = exact
+                ranked.append((not exact, candidate_match.difference(entry.get("duration") or 0), url))
+        for _, _, url in sorted(ranked):
             yield url
 
     # --- ПРОВЕРКА БЕЛОГО СПИСКА (по полной строке артистов и по каждому артисту отдельно) ---
-    artist_url = None
-    if TRUSTED_FILE.exists():
-        try:
-            # utf-8-sig — чтобы не спотыкаться на BOM (PowerShell, Блокнот и т.п.)
-            with open(TRUSTED_FILE, 'r', encoding='utf-8-sig') as f:
-                trusted = {k.lower(): v for k, v in json.load(f).items()}
-            for name in [artist] + split_artists(artist):
-                if name.lower() in trusted:
-                    artist_url = trusted[name.lower()]
-                    logger.info(f"⭐ {name} в белом списке. Ищу на официальной странице.")
-                    break
-        except Exception as e:
-            logger.error(f"Ошибка чтения белого списка: {e}")
+    artist_url, trusted_artist = _sc_trusted_page(artist)
 
     # 1. Официальная страница артиста — артиста внутри не проверяем, он и так «свой»
     if artist_url and (not prefer_uncensored or is_soundcloud_url(artist_url)):
-        yield from match_entries(_sc_list_page(f"{artist_url}/tracks"), check_artist=False)
+        logger.info("⭐ %s в белом списке. Ищу на официальной странице.", trusted_artist)
+        yield from match_entries(_sc_list_page(f"{artist_url}/tracks"), check_artist=False, trusted_artist=trusted_artist)
 
     # 2. Общий поиск: несколько вариантов запроса (главный артист + чистое название, все артисты, первые слова, ...)
     for query in build_search_queries(artist, title, limit=SC_MAX_QUERIES):
@@ -289,19 +342,27 @@ def _download_candidate(url: str, destination: Path, duration: int) -> str | Non
 
 
 def _sync_download(artist: str, title: str, filename: str, duration: int = 0, *,
-                   uploads_dir: Path = UPLOADS_DIR, prefer_uncensored=False) -> tuple[str | None, str | None, str | None]:
+                   uploads_dir: Path = UPLOADS_DIR, prefer_uncensored=False,
+                   candidate_match=None) -> tuple[str | None, str | None, str | None]:
     if _sc_in_cooldown():
         return None, "cooldown", None
     uploads_dir.mkdir(parents=True, exist_ok=True)
     destination = uploads_dir / f"{(filename or 'track')[:55]}_{uuid.uuid4().hex[:12]}.mp3"
     attempts = 0
     forbidden = 0
+    evidence = {}
+    best = None
+    urls = (_iter_matches(artist, title, duration, prefer_uncensored, candidate_match=candidate_match, evidence=evidence)
+            if candidate_match else _iter_matches(artist, title, duration, prefer_uncensored))
     try:
-        for attempts, url in enumerate(_iter_matches(artist, title, duration, prefer_uncensored), start=1):
+        for attempts, url in enumerate(urls, start=1):
             if _sc_in_cooldown():
-                return None, "cooldown", None
+                if best is None:
+                    return None, "cooldown", None
+                break
             try:
-                path = _download_candidate(url, destination, duration)
+                target = destination.with_suffix(".candidate.mp3") if candidate_match else destination
+                path = _download_candidate(url, target, 0 if candidate_match else duration)
             except SoundCloudForbidden:
                 forbidden += 1
                 if forbidden >= 2:
@@ -309,22 +370,40 @@ def _sync_download(artist: str, title: str, filename: str, duration: int = 0, *,
                 logger.info("SoundCloud: кандидат вернул HTTP 403, проверяю другую запись.")
             else:
                 if path:
-                    return path, None, url if _sc_public_url(url) else (_sc_webpage_url(url) or url)
+                    if candidate_match is None:
+                        return path, None, url if _sc_public_url(url) else (_sc_webpage_url(url) or url)
+                    error = candidate_match.difference(mp3_length(path))
+                    score = (not evidence[url], error)
+                    if best is None or score < best[0]:
+                        Path(path).replace(destination)
+                        best = score, url
+                    else:
+                        Path(path).unlink(missing_ok=True)
+                    if evidence[url] and error <= AUTO_REVIEW_TOLERANCE_MS:
+                        break
             if attempts >= SC_MAX_DOWNLOAD_ATTEMPTS:
                 break
     except SoundCloudForbidden:
         _sc_pause()
-        return None, "forbidden", None
+        if best is None:
+            return None, "forbidden", None
+
+    if best is not None:
+        score, url = best
+        candidate_match.confirmed = not score[0]
+        return str(destination), None, url if _sc_public_url(url) else (_sc_webpage_url(url) or url)
 
     logger.info(f"SoundCloud: ничего не подошло для {artist} - {title} (попыток скачивания: {attempts})")
     return None, "error", None
 
 async def download_track_from_youtube(artist: str, title: str, duration: int = 0, *,
-                                      uploads_dir: Path = UPLOADS_DIR, prefer_uncensored=False) -> tuple[str | None, str | None, str | None]:
+                                      uploads_dir: Path = UPLOADS_DIR, prefer_uncensored=False,
+                                      candidate_match=None) -> tuple[str | None, str | None, str | None]:
     """Имя оставлено прежним для совместимости (на деле — SoundCloud). duration (сек) — необязательная сверка длины."""
     safe_name = "".join(c for c in f"{artist} - {title}" if c.isalnum() or c in " -_").strip()
     return await asyncio.to_thread(_sync_download, artist, title, safe_name, duration,
-                                   uploads_dir=uploads_dir, prefer_uncensored=prefer_uncensored)
+                                   uploads_dir=uploads_dir, prefer_uncensored=prefer_uncensored,
+                                   candidate_match=candidate_match)
 
 
 # ============================================================
@@ -333,16 +412,18 @@ async def download_track_from_youtube(artist: str, title: str, duration: int = 0
 # Яндекс используется ТОЛЬКО для метаданных плейлиста (artist, title, duration, yandex_id).
 # Аудио оттуда не качаем: Яндекс отдаёт цензурированные версии.
 async def download_track_smart(track: dict, *, uploads_dir: Path = UPLOADS_DIR,
-                               prefer_uncensored=False) -> tuple[str | None, str | None, str | None]:
+                               prefer_uncensored=False, candidate_match=None) -> tuple[str | None, str | None, str | None]:
     """track = {'artist', 'title', 'duration'?, ...}  ->  (file_path | None, err | None, source_url | None)."""
     artist = track.get('artist') or ''
     title = track.get('title') or ''
     duration = int(track.get('duration') or 0)
     last_err = None
+    match_options = {"candidate_match": candidate_match} if candidate_match is not None else {}
 
     # 1. SoundCloud — ОСНОВНОЙ источник (там 99% без цензуры)
     path, err, src = await download_track_from_youtube(artist, title, duration,
-                                                       uploads_dir=uploads_dir, prefer_uncensored=prefer_uncensored)
+                                                       uploads_dir=uploads_dir, prefer_uncensored=prefer_uncensored,
+                                                       **match_options)
     if path:
         return path, None, src
     last_err = err
@@ -351,7 +432,7 @@ async def download_track_smart(track: dict, *, uploads_dir: Path = UPLOADS_DIR,
     # 2. Hitmo — ЗАПАСНОЙ (через прокси, если SoundCloud не смог)
     try:
         path, err, src = await download_from_hitmo(artist, title, uploads_dir, duration,
-                                                 prefer_uncensored=prefer_uncensored)
+                                                 prefer_uncensored=prefer_uncensored, **match_options)
         if path:
             await asyncio.to_thread(ensure_track_has_cover, path, artist, title)
             return path, None, src

@@ -26,6 +26,11 @@ from urllib.parse import quote, urljoin, urlparse, parse_qs, urlencode, urlunpar
 import requests
 import urllib3
 
+try:
+    from .artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
+except ImportError:  # модуль запущен не как пакет (backend/ добавлен в sys.path)
+    from artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
+
 # Отключаем спам про невалидные SSL-сертификаты в консоли
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -275,6 +280,7 @@ BAD_WORDS = [
     '8d', '8 d', '8-d', '8d audio', 'echo', 'эхо', 'cover', 'instrumental', 'минус', 'кавер',
     'slowed', 'reverb', 'speed up', 'sped up', 'speedup', 'nightcore', 'найткор',
     'ускорен*', 'замедлен*', 'remix', 'ремикс*', 'mashup', 'karaoke', 'караоке', 'live',
+    'acoustic', 'акустическая версия', 'remaster', 'remastered', 'концертная версия',
 ]
 
 
@@ -307,8 +313,7 @@ _CENSORED_LABEL = re.compile(
 
 def has_censored_label(text: str, requested_title: str = "") -> bool:
     label = _UNCENSORED_LABEL.sub("", norm(text))
-    base_title = re.split(r"[\[(]|\s+[-–—]\s+", requested_title, maxsplit=1)[0]
-    requested = {match[0] for match in _CENSORED_LABEL.finditer(norm(base_title))}
+    requested = {match[0] for match in _CENSORED_LABEL.finditer(norm(requested_title))}
     return any(match[0] not in requested for match in _CENSORED_LABEL.finditer(label))
 
 
@@ -434,6 +439,29 @@ def _page_signature(page: str, with_description: bool = True) -> str:
         if m:
             parts.append(m.group(1))
     return " | ".join(" ".join(unescape(p).split()) for p in parts if p)
+
+
+def check_hitmo_metadata(url: str, match) -> bool | None:
+    parsed = urlparse(url)
+    allowed_hosts = {urlparse(host).netloc for host in HITMO_HOSTS}
+    if parsed.scheme not in {"https", "http"} or parsed.netloc not in allowed_hosts:
+        return False
+    try:
+        with _make_session() as session, session.get(
+            url, timeout=(6, 10), allow_redirects=False,
+        ) as response:
+            if response.status_code in {404, 410}:
+                return False
+            if response.status_code != 200 or _looks_blocked(response.text):
+                return None
+            headline = _page_signature(response.text, with_description=False)
+    except requests.exceptions.RequestException:
+        return None
+    if not headline:
+        return None
+    if has_bad_marker(headline, match.title) or has_censored_label(headline, match.title):
+        return False
+    return any(match.matches(text) for text in headline.split(" | "))
 
 
 def _iter_matches(session: requests.Session, artist: str, title: str, state: dict, prefer_uncensored=False):
@@ -625,7 +653,7 @@ def _download_candidate(
 
 
 def _sync_download_from_hitmo(
-    artist: str, title: str, uploads_dir: Path, duration: int = 0, prefer_uncensored=False
+    artist: str, title: str, uploads_dir: Path, duration: int = 0, prefer_uncensored=False, candidate_match=None,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """Синхронная функция — вызывается из asyncio.to_thread."""
     uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -638,23 +666,43 @@ def _sync_download_from_hitmo(
     session = _make_session()
     state: dict = {}
     tried = wrong = 0
+    best = None
+    staging = dest.with_suffix(".candidate.mp3") if candidate_match else dest
 
     try:
         for track_url, page in _iter_matches(session, artist, title, state, prefer_uncensored):
             tried += 1
-            ok, err = _download_candidate(session, track_url, page, dest, duration,
+            ok, err = _download_candidate(session, track_url, page, staging, 0 if candidate_match else duration,
                                           prefer_uncensored=prefer_uncensored)
             if ok:
-                return str(dest), None, track_url
+                if candidate_match is None:
+                    return str(dest), None, track_url
+                headlines = _page_signature(page, with_description=False).split(" | ")
+                confirmed = any(candidate_match.matches(text) for text in headlines)
+                difference = candidate_match.difference(mp3_length(staging))
+                score = (not confirmed, difference)
+                if best is None or score < best[0]:
+                    staging.replace(dest)
+                    best = score, track_url
+                else:
+                    staging.unlink(missing_ok=True)
+                if confirmed and difference <= AUTO_REVIEW_TOLERANCE_MS:
+                    break
             if err == "wrong_version":
                 wrong += 1
             if tried >= HITMO_MAX_DOWNLOADS:
                 break
     except Exception as e:
         logger.error(f"[Hitmo] Ошибка поиска/скачивания {artist} - {title}: {e}")
-        try: dest.unlink(missing_ok=True)
+        try: staging.unlink(missing_ok=True)
         except Exception: pass
-        return None, "error", None
+        if best is None:
+            return None, "error", None
+
+    if best is not None:
+        score, url = best
+        candidate_match.confirmed = not score[0]
+        return str(dest), None, url
 
     if tried == 0:
         if state.get("status") == "network":
@@ -793,11 +841,12 @@ async def parse_artist_page_hitmo(url: str) -> list[dict]:
 
 
 async def download_from_hitmo(
-    artist: str, title: str, uploads_dir: Path, duration: int = 0, *, prefer_uncensored=False
+    artist: str, title: str, uploads_dir: Path, duration: int = 0, *, prefer_uncensored=False, candidate_match=None,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """Асинхронная обёртка. Возвращает (file_path, err_type, source_url).
 
     err_type: 'not_found' (сайт ответил, подходящего трека нет) | 'error' (сайт недоступен/блокирует/сбой)
               | 'wrong_version' (кандидаты были, но ни один не прошёл по длительности).
     """
-    return await asyncio.to_thread(_sync_download_from_hitmo, artist, title, uploads_dir, duration, prefer_uncensored)
+    return await asyncio.to_thread(_sync_download_from_hitmo, artist, title, uploads_dir, duration, prefer_uncensored,
+                                   candidate_match)

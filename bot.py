@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from backend.display_title import display_title
 from backend import album_import
 from backend.artist_catalog import fetch_cover
 from backend.artist_catalog_store import metadata_key
@@ -711,13 +712,19 @@ async def show_import_destination_menu(
     source_type: str = "unknown",
     direct_url: str = None,
     liked_tracks: list | None = None,
+    progress: Message | None = None,
+    notice: str = "",
 ):
     reserved_count = len(tracks)
     all_tracks = liked_tracks if liked_tracks is not None else tracks
     cached_tracks = [track for track in all_tracks if track.get("cached_track_id")]
     text, keyboard = import_destination_menu(reserved_count, len(cached_tracks))
     try:
-        menu = await message.answer(text, reply_markup=keyboard)
+        if progress is None:
+            menu = await message.answer(text, reply_markup=keyboard)
+        else:
+            await progress.edit_text(f"{notice}\n\n{text}" if notice else text, reply_markup=keyboard)
+            menu = progress
     except Exception:
         await refund_downloads(user_id, reserved_count, quota_date)
         raise
@@ -781,6 +788,7 @@ async def cmd_import_text(message: Message, command: CommandObject) -> None:
 
 @dp.message(Command("import"))
 async def cmd_import(message: Message, command: CommandObject) -> None:
+    progress = None
     try:
         user = await _ensure_user(message)
         url = (command.args or "").strip()
@@ -790,10 +798,10 @@ async def cmd_import(message: Message, command: CommandObject) -> None:
         remaining_limit = limit_info.get("remaining", 0)
 
         if is_yandex_import_url(url):
-            await message.answer("🔎 Читаю метаданные Яндекс Музыки…")
+            progress = await message.answer("🔎 Читаю метаданные Яндекс Музыки…")
             tracks, _, release = await asyncio.to_thread(parse_yandex_import, url)
             if not tracks:
-                return await message.answer("Треков не найдено.")
+                return await progress.edit_text("Треков не найдено.")
             cover = await asyncio.to_thread(fetch_cover, release.cover_url) if release and release.cover_url else None
             await save_yandex_metadata(tracks, release, cover)
             tracks = list({track["source_id"]: track for track in tracks}.values())
@@ -806,7 +814,7 @@ async def cmd_import(message: Message, command: CommandObject) -> None:
                     downloadable.append(track)
             granted, quota_date = await reserve_downloads(int(user["id"]), len(downloadable))
             await show_import_destination_menu(message, int(user["id"]), downloadable[:granted], quota_date,
-                                               source_type="yandex", liked_tracks=tracks)
+                                               source_type="yandex", liked_tracks=tracks, progress=progress)
             return
 
         single_track = await asyncio.to_thread(parse_single_track, url)
@@ -827,10 +835,10 @@ async def cmd_import(message: Message, command: CommandObject) -> None:
             return
 
         remaining_text = "∞" if remaining_limit is None else str(remaining_limit)
-        await message.answer(f"🔎 Сканирую плейлист... (Доступно сегодня: {remaining_text})")
+        progress = await message.answer(f"🔎 Сканирую плейлист... (Доступно сегодня: {remaining_text})")
         tracks, _ = await asyncio.to_thread(parse_playlist, url)
         source_type = detect_source(url)
-        if not tracks: return await message.answer("Треков не найдено.")
+        if not tracks: return await progress.edit_text("Треков не найдено.")
         
         tracks_to_import = []
         for track in tracks:
@@ -850,13 +858,16 @@ async def cmd_import(message: Message, command: CommandObject) -> None:
 
         await show_import_destination_menu(
             message, int(user["id"]), tracks=tracks_to_import, quota_date=quota_date,
-            source_type=source_type, liked_tracks=tracks
+            source_type=source_type, liked_tracks=tracks, progress=progress
         )
             
-    except ValueError as exc: await message.answer(f"Некорректная ссылка: {esc(str(exc))}")
+    except ValueError as exc:
+        respond = progress.edit_text if progress else message.answer
+        await respond(f"Некорректная ссылка: {esc(str(exc))}")
     except Exception as exc:
         log(f"Ошибка /import: {exc}")
-        await message.answer("Не удалось импортировать плейлист.")
+        respond = progress.edit_text if progress else message.answer
+        await respond("Не удалось импортировать плейлист.")
 
 @dp.message(Command("import_artist_hitmo"))
 async def cmd_import_artist_hitmo(message: Message, command: CommandObject) -> None:
@@ -911,13 +922,13 @@ async def cmd_import_artist_hitmo(message: Message, command: CommandObject) -> N
     tracks_to_import = tracks_to_import[:granted]
 
     if len(unique_tracks) > granted:
-        await status_msg.edit_text(f"⚠️ Найдено {len(unique_tracks)} новых треков, но твой лимит позволяет скачать только {granted}.")
+        notice = f"⚠️ Найдено {len(unique_tracks)} новых треков. Доступно для скачивания: {granted}."
     else:
-        await status_msg.edit_text(f"✅ Найдено {len(liked_tracks)} треков.")
+        notice = f"✅ Найдено {len(liked_tracks)} треков."
 
     await show_import_destination_menu(
         message, int(user["id"]), tracks=tracks_to_import, quota_date=quota_date,
-        source_type="hitmo_artist", liked_tracks=liked_tracks
+        source_type="hitmo_artist", liked_tracks=liked_tracks, progress=status_msg, notice=notice
     )
 
 @dp.callback_query(F.data.startswith("import_dest_"))
@@ -1149,7 +1160,7 @@ async def cmd_search(message: Message, command: CommandObject) -> None:
     await message.answer(f"🔎 Ищу в базе: {esc(query)}...")
     tracks = await search_tracks(query, limit=5)
     if not tracks: return await message.answer("Ничего не найдено.")
-    keyboard = [[InlineKeyboardButton(text=f"{t['artist']} - {t['title']}"[:40], callback_data=f"dl_{t['id']}")] for t in tracks]
+    keyboard = [[InlineKeyboardButton(text=f"{t['artist']} - {display_title(t['title'])}"[:40], callback_data=f"dl_{t['id']}")] for t in tracks]
     await message.answer(f"Найдено {len(tracks)} трек(ов):", reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
 
 @dp.callback_query(F.data.startswith("dl_"))
@@ -1163,7 +1174,7 @@ async def process_download(callback: CallbackQuery):
     if not track or not track["file_path"] or not Path(track["file_path"]).exists(): return await callback.answer("Трек не найден.", show_alert=True)
     await callback.answer("Отправляю файл...")
     try:
-        await callback.message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=f"🎵 {esc(track['artist'])} — {esc(track['title'])}", title=track['title'], performer=track['artist'])
+        await callback.message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}", title=display_title(track['title']), performer=track['artist'])
         if not limit_info["is_premium"]:
             await increment_download_count(int(user["id"]), 1)
         await increment_track_download(track_id)
@@ -1181,7 +1192,7 @@ async def cmd_get_track(message: Message) -> None:
         if not limit_info["allowed"]: return await message.answer("⛔ Лимит исчерпан")
         track = await get_track_by_id(track_id)
         if not track or not track["file_path"] or not Path(track["file_path"]).exists(): return await message.answer("❌ Трек или файл не найден.")
-        await message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=f"🎵 {esc(track['artist'])} — {esc(track['title'])}", title=track['title'], performer=track['artist'])
+        await message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}", title=display_title(track['title']), performer=track['artist'])
         if not limit_info["is_premium"]:
             await increment_download_count(int(user["id"]), 1)
         await increment_track_download(track_id)
@@ -1323,7 +1334,7 @@ async def cache_missing_audio(chat_id: int, message: Message | None = None) -> N
                 chat_id=chat_id,
                 audio=FSInputFile(file_path),
                 thumbnail=thumbnail, # <--- ГЛАВНАЯ МАГИЯ
-                title=track['title'], 
+                title=display_title(track['title']), 
                 performer=track['artist'],
                 disable_notification=True,
                 request_timeout=60 if message is None else 300,
@@ -1412,7 +1423,7 @@ async def _send_next_moderation_track(message: Message, admin_internal_id: int, 
         
         caption = (
             f"⚠️ <b>Трек не скачался автоматически!</b>\n\n"
-            f"🎵 <b>{esc(track['artist'])} — {esc(track['title'])}</b>\n"
+            f"🎵 <b>{esc(track['artist'])} — {esc(display_title(track['title']))}</b>\n"
             f"Источник: {src_display}\n"
             f"Отправил: ID {track['uploaded_by']}\n"
             f"Оригинальная длительность: {format_time(orig_dur) if orig_dur else 'Неизвестно'}\n\n"
@@ -1426,13 +1437,12 @@ async def _send_next_moderation_track(message: Message, admin_internal_id: int, 
         ]
         kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
         
-        await message.answer(caption, reply_markup=kb)
+        await render_panel(message, caption, markup=kb, edit=from_menu)
         return
 
     if not file_path.exists():
         await update_track_status(track["id"], "rejected", admin_internal_id)
-        await message.answer(f"⚠️ Файл {esc(track['title'])} утерян. Статус: rejected.")
-        return await _send_next_moderation_track(message, admin_internal_id)
+        return await _send_next_moderation_track(message, admin_internal_id, from_menu=from_menu)
 
     if track["bitrate"] == 0 or track["duration"] == 0:
         br, dur = await asyncio.to_thread(get_audio_info, file_path)
@@ -1461,7 +1471,7 @@ async def _send_next_moderation_track(message: Message, admin_internal_id: int, 
     src_link_text = f'\n🔗 <a href="{esc(src_url)}">Источник</a>' if src_url else ""
 
     caption = (
-        f"🎵 <b>{esc(track['artist'])} — {esc(track['title'])}</b>\n"
+        f"🎵 <b>{esc(track['artist'])} — {esc(display_title(track['title']))}</b>\n"
         f"Битрейт: {track['bitrate']} kbps | Длительность: {track['duration']} сек.\n"
         f"Источник: {src_display}\n"
         f"Отправил: ID {track['uploaded_by']}"
@@ -1469,7 +1479,6 @@ async def _send_next_moderation_track(message: Message, admin_internal_id: int, 
         f"{src_link_text}"
     )
 
-    loading_msg = await message.answer("⏳ Создаю превью...")
     preview_path = await create_preview_audio(file_path, track['duration'])
     audio_to_send = preview_path if preview_path else file_path
     is_preview = preview_path is not None
@@ -1485,27 +1494,31 @@ async def _send_next_moderation_track(message: Message, admin_internal_id: int, 
     kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
     try:
-        await message.answer_audio(audio=FSInputFile(audio_to_send), caption=caption, reply_markup=kb)
-        await loading_msg.delete()
+        await message.answer_audio(audio=FSInputFile(audio_to_send), caption=caption,
+                                   title=display_title(track["title"]), performer=track["artist"], reply_markup=kb)
     except Exception as e:
-        await loading_msg.edit_text(f"❌ Ошибка отправки: {esc(str(e))}")
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Повторить", callback_data="admin_review"),
+            InlineKeyboardButton(text="К модерации", callback_data="admin_moderate"),
+        ]])
+        await render_panel(message, f"❌ Ошибка отправки: {esc(str(e))}", markup=markup, edit=from_menu)
     finally:
         if preview_path and preview_path.exists(): preview_path.unlink()
 
-async def show_moderation_menu(message: Message, *, edit=False) -> None:
+async def show_moderation_menu(message: Message, *, edit=False, fresh=False) -> None:
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Обычная модерация", callback_data="admin_review")],
         [InlineKeyboardButton(text="Импорт из Яндекс Музыки", callback_data="yaimp:list")],
         [InlineKeyboardButton(text="Жалобы", callback_data="complaint:list:0")],
     ])
-    await render_panel(message, "<b>Модерация треков</b>", markup=keyboard, edit=edit)
+    await render_panel(message, "<b>Модерация треков</b>", markup=keyboard, edit=edit, fresh=fresh)
 
 
 @dp.message(Command("moderate"))
 async def cmd_moderate(message: Message) -> None:
     if message.from_user.id != ADMIN_ID:
         return await message.answer("⛔ Нет прав.")
-    await show_moderation_menu(message)
+    await show_moderation_menu(message, fresh=True)
 
 @dp.callback_query(F.data.startswith("mod_"))
 async def process_moderation(callback: CallbackQuery):
@@ -1516,7 +1529,8 @@ async def process_moderation(callback: CallbackQuery):
     admin_user = await get_user(callback.from_user.id)
     track = await get_track_by_id(track_id)
 
-    if not track: return await callback.answer("Трек не найден.", show_alert=True)
+    if not track or track["status"] != "pending":
+        return await callback.answer("Трек уже обработан или недоступен.", show_alert=True)
 
     if action == "soundcloud":
         await callback.answer("Ищу на SoundCloud...")
@@ -1524,15 +1538,17 @@ async def process_moderation(callback: CallbackQuery):
         link = await asyncio.to_thread(find_soundcloud_link, query)
         
         if link:
-            await callback.message.answer(
+            await render_panel(
+                callback.message,
                 f"🔍 <b>Найдено на SoundCloud:</b>\n"
-                f"🎵 {esc(track['artist'])} — {esc(track['title'])}\n"
+                f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}\n"
                 f'🔗 <a href="{esc(link)}">Открыть ссылку</a>\n\n'
                 f"Скачайте трек и отправьте его боту, чтобы заменить текущую версию.",
-                disable_web_page_preview=True
+                markup=callback.message.reply_markup,
             )
         else:
-            await callback.answer("❌ Не удалось найти трек на SoundCloud.", show_alert=True)
+            await render_panel(callback.message, "❌ Не удалось найти трек на SoundCloud.\n\n" +
+                               callback.message.html_text, markup=callback.message.reply_markup)
         return
 
     if action == "full":
@@ -1543,12 +1559,6 @@ async def process_moderation(callback: CallbackQuery):
         processing_full_tracks.add(track_id)
         await callback.answer("Загружаю полный трек...")
         
-        chat_id = callback.message.chat.id
-        try: await callback.message.delete()
-        except: pass
-        
-        status_msg = await bot.send_message(chat_id, "⏳ Загружаю полный трек...")
-            
         kb_buttons = [[InlineKeyboardButton(text="✅ Одобрить", callback_data=f"mod_approve_{track_id}"), InlineKeyboardButton(text="❌ Отклонить", callback_data=f"mod_reject_{track_id}")]]
         kb_buttons.append([InlineKeyboardButton(text="📥 Скачать вручную (файл/ссылка)", callback_data=f"mod_manual_{track_id}")])
             
@@ -1574,7 +1584,7 @@ async def process_moderation(callback: CallbackQuery):
         src_link_text = f'\n🔗 <a href="{esc(src_url)}">Источник</a>' if src_url else ""
 
         caption = (
-            f"🎵 <b>{esc(track['artist'])} — {esc(track['title'])}</b>\n"
+            f"🎵 <b>{esc(track['artist'])} — {esc(display_title(track['title']))}</b>\n"
             f"Битрейт: {track['bitrate']} kbps | Длительность: {track['duration']} сек.\n"
             f"Источник: {src_display}\n"
             f"Отправил: ID {track['uploaded_by']}\n\n"
@@ -1585,10 +1595,10 @@ async def process_moderation(callback: CallbackQuery):
         try:
             for attempt in range(3):
                 try:
-                    await bot.send_audio(
-                        chat_id=chat_id, 
+                    await callback.message.answer_audio(
                         audio=FSInputFile(Path(track["file_path"])), 
-                        caption=caption, 
+                        caption=caption,
+                        title=display_title(track["title"]), performer=track["artist"],
                         reply_markup=kb
                     )
                     success = True
@@ -1596,25 +1606,17 @@ async def process_moderation(callback: CallbackQuery):
                 except Exception as e:
                     log(f"Попытка {attempt+1} отправить полный трек не удалась: {e}")
                     if attempt < 2:
-                        try:
-                            await status_msg.edit_text(f"⏳ Ошибка сети. Пробую отправить еще раз через 5 секунд (попытка {attempt+2}/3)...")
-                        except: pass
                         await asyncio.sleep(5)
         except Exception as final_e:
             log(f"Критическая ошибка при отправке полного трека: {final_e}")
         finally:
-            if success:
-                try: await status_msg.delete()
-                except: pass
-            else:
-                try:
-                    await status_msg.edit_text(
-                        "❌ Не удалось отправить полный трек из-за плохого соединения.\n\n"
-                        "Вы можете одобрить или отклонить трек по превью, либо попробовать позже.",
-                        reply_markup=kb
-                    )
-                except: pass
             processing_full_tracks.discard(track_id)
+            if not success:
+                await render_panel(
+                    callback.message,
+                    "❌ Не удалось отправить полный трек из-за плохого соединения.\n\n"
+                    "Можно вернуться к превью или повторить отправку.",
+                )
         return
 
     if action == "manual":
@@ -1622,33 +1624,32 @@ async def process_moderation(callback: CallbackQuery):
         waiting_for_replacement[callback.from_user.id] = track_id
         
         caption = (
-            f"🎵 <b>{esc(track['artist'])} — {esc(track['title'])}</b>\n\n"
+            f"🎵 <b>{esc(track['artist'])} — {esc(display_title(track['title']))}</b>\n\n"
             f"📥 <b>Отправь мне MP3-файл</b> (как документ или аудио), или <b>пришли прямую ссылку на SoundCloud или YouTube</b>.\n\n"
             f"Бот скачает трек, заменит текущую версию и <b>отправит на повторную модерацию</b>!"
         )
         
-        try:
-            await callback.message.delete()
-        except: pass
-        
-        await callback.message.answer(caption)
+        await callback.message.answer(caption, reply_markup=ForceReply())
         return
 
     await callback.answer("Обрабатываю...")
     try:
         if action == "approve":
             published_id = await update_track_status(track_id, "approved", int(admin_user["id"]))
-            new_caption = (callback.message.caption or "") + "\n\n✅ <b>ОДОБРЕНО</b>"
+            new_caption = callback.message.html_text + "\n\n✅ <b>ОДОБРЕНО</b>"
             status_text = "✅ Одобрен!" if published_id == track_id else f"✅ Использован трек из базы #{published_id}."
         else:
             await delete_track(track_id)
-            new_caption = (callback.message.caption or "") + "\n\n❌ <b>ОТКЛОНЕНО</b>"
+            new_caption = callback.message.html_text + "\n\n❌ <b>ОТКЛОНЕНО</b>"
             status_text = "❌ Отклонен."
 
-        await callback.message.edit_caption(caption=new_caption, reply_markup=None)
+        if callback.message.audio:
+            await callback.message.edit_caption(caption=new_caption, reply_markup=None)
+        else:
+            await render_panel(callback.message, new_caption)
         author = await get_user_by_internal_id(track["uploaded_by"])
-        if author:
-            try: await bot.send_message(author["telegram_id"], f"Твой трек <b>{esc(track['artist'])} — {esc(track['title'])}</b> прошел модерацию.\nСтатус: {status_text}")
+        if author and author["telegram_id"] != callback.message.chat.id:
+            try: await bot.send_message(author["telegram_id"], f"Твой трек <b>{esc(track['artist'])} — {esc(display_title(track['title']))}</b> прошел модерацию.\nСтатус: {status_text}")
             except: pass
     except Exception as e:
         log(f"Ошибка при обновлении статуса: {e}")
@@ -1695,6 +1696,7 @@ async def handle_audio(message: Message) -> None:
         await process_trailer(message, message.audio)
         return
 
+    progress = None
     try:
         user = await _ensure_user(message)
         audio = message.audio
@@ -1704,7 +1706,11 @@ async def handle_audio(message: Message) -> None:
         ext = Path(audio.file_name or "track.mp3").suffix or ".mp3"
         dest = UPLOADS_DIR / _safe_filename(f"{audio.file_unique_id}{ext}")
 
-        await message.answer("📥 Скачиваю и проверяю качество трека...")
+        progress_text = "📥 Скачиваю и проверяю качество трека..."
+        if message.from_user.id in waiting_for_replacement:
+            progress = await render_panel(message, progress_text, edit=False)
+        else:
+            progress = await message.answer(progress_text)
         await bot.download(audio, destination=dest)
 
         title, artist, bitrate, duration = "Unknown", "Unknown", 0, 0
@@ -1737,14 +1743,13 @@ async def handle_audio(message: Message) -> None:
             elif title == "Unknown": title = stem
 
         is_replacement = message.from_user.id in waiting_for_replacement
-
         if not is_replacement and (duration < 60 or (bitrate > 0 and bitrate < 192)):
             dest.unlink()
-            return await message.answer(f"❌ Трек отклонен: {'длительность < минуты' if duration < 60 else 'битрейт < 192 kbps'}.")
+            return await progress.edit_text(f"❌ Трек отклонен: {'длительность < минуты' if duration < 60 else 'битрейт < 192 kbps'}.")
 
         if title == "Unknown" or artist == "Unknown":
             dest.unlink()
-            return await message.answer("❌ Трек отклонен: нет метаданных.")
+            return await progress.edit_text("❌ Трек отклонен: нет метаданных.")
 
         new_filename = f"{_safe_filename(artist)} - {_safe_filename(title)}.mp3"
         final_dest = UPLOADS_DIR / new_filename
@@ -1761,7 +1766,7 @@ async def handle_audio(message: Message) -> None:
                 try: Path(old_path).unlink()
                 except: pass
                 
-            await message.answer(f"✅ Файл успешно заменен! Новая длительность: {duration} сек.\n\n⏳ Отправляю на повторную модерацию...")
+            await progress.edit_text(f"✅ Файл заменён. Новая длительность: {duration} сек. Трек снова на модерации.")
             
             admin_user = await get_user(message.from_user.id)
             await _send_next_moderation_track(message, int(admin_user["id"]))
@@ -1776,14 +1781,15 @@ async def handle_audio(message: Message) -> None:
             )
         except ValueError as e:
             dest.unlink()
-            return await message.answer(f"❌ Ошибка: {esc(str(e))}")
+            return await progress.edit_text(f"❌ Ошибка: {esc(str(e))}")
 
         result = await add_points(int(user["id"]), points_reward, "upload_track")
-        await message.answer(f"🎵 <b>{esc(artist)} — {esc(title)}</b>\nБитрейт: {bitrate} kbps | Длительность: {duration} сек.\n\n✅ Отправлен на проверку!\n💰 +{points_reward} поинтов.")
+        await progress.edit_text(f"🎵 <b>{esc(artist)} — {esc(title)}</b>\nБитрейт: {bitrate} kbps | Длительность: {duration} сек.\n\n✅ Отправлен на проверку!\n💰 +{points_reward} поинтов.")
         await _notify_level_up(message, result)
     except Exception as exc:
         log(f"Ошибка обработки аудио: {exc}")
-        await message.answer("Не удалось отправить трек.")
+        respond = progress.edit_text if progress else message.answer
+        await respond("Не удалось отправить трек.")
 
 @dp.message(F.document)
 async def handle_document(message: Message) -> None:
@@ -1948,7 +1954,7 @@ async def handle_text(message: Message) -> None:
             if not track:
                 return await message.answer("❌ Трек не найден в базе.")
                 
-            await message.answer("⏳ Скачиваю трек по ссылке...")
+            progress = await render_panel(message, "⏳ Скачиваю трек по ссылке...", edit=False)
             
             try:
                 file_path, _, src_url = await downloader(url, track["artist"], track["title"])
@@ -1965,13 +1971,13 @@ async def handle_text(message: Message) -> None:
                         try: Path(old_path).unlink()
                         except: pass
                         
-                    await message.answer(f"✅ Трек успешно скачан и заменен!\nБитрейт: {br} kbps | Длительность: {dur} сек.\n\n⏳ Отправляю на повторную модерацию...")
+                    await progress.edit_text(f"✅ Файл заменён. Битрейт: {br} kbps · длительность: {dur} сек.\nТрек снова на модерации.")
                     
                     admin_user = await get_user(message.from_user.id)
                     await _send_next_moderation_track(message, int(admin_user["id"]))
                 else:
                     waiting_for_replacement.setdefault(message.from_user.id, track_id)
-                    await message.answer(
+                    await progress.edit_text(
                         youtube_error if is_youtube else
                         "❌ Не удалось скачать трек по этой ссылке (файл поврежден или пустой). "
                         "Скорее всего, SoundCloud его заблокировал. Попробуй скинуть файлом."
@@ -1979,7 +1985,7 @@ async def handle_text(message: Message) -> None:
             except Exception as e:
                 log(f"Ошибка скачивания по ссылке: {e}")
                 waiting_for_replacement.setdefault(message.from_user.id, track_id)
-                await message.answer(
+                await progress.edit_text(
                     youtube_error if is_youtube else "❌ Ошибка сервера при скачивании. Попробуй скинуть файлом."
                 )
             return
@@ -2007,7 +2013,7 @@ async def inline_query_handler(inline_query: InlineQuery) -> None:
             InlineQueryResultCachedAudio(
                 id=str(t["id"]),
                 audio_file_id=t["file_id"],
-                caption=f"🎵 {t['artist']} — {t['title']}\n⭐ Качество: {quality}"
+                caption=f"🎵 {t['artist']} — {display_title(t['title'])}\n⭐ Качество: {quality}"
             )
         )
         
@@ -2034,6 +2040,7 @@ async def register_bot_commands() -> None:
         admin_commands = [
             BotCommand(command="admin", description="Админ-панель"),
             BotCommand(command="moderate", description="Модерация треков"),
+            BotCommand(command="import_artist_yandex", description="Импорт артиста из Яндекс Музыки"),
             BotCommand(command="deletetrack", description="Удалить трек · <id трека>"),
             BotCommand(command="addlimit", description="Установить лимит · [<id пользователя>] <число>"),
             BotCommand(command="resetlimit", description="Сбросить свой счётчик скачиваний"),
