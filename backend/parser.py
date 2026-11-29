@@ -219,7 +219,11 @@ def _ordered_yandex_objects(client: Client, playlist) -> list[tuple[str, object]
 
     missing = list(dict.fromkeys(tid for tid in entries if tid not in full_tracks))
     for offset in range(0, len(missing), 100):
-        for track in client.tracks(missing[offset:offset + 100], timeout=15) or []:
+        try:
+            tracks = client.tracks(missing[offset:offset + 100], timeout=15) or []
+        except NotFoundError:
+            continue
+        for track in tracks:
             if track and getattr(track, "id", None) is not None:
                 full_tracks[str(track.id)] = track
 
@@ -237,7 +241,7 @@ def _ordered_yandex_tracks(client: Client, playlist) -> list[dict]:
 
 def parse_yandex_import(url: str):
     """Read track and release metadata without requesting audio."""
-    from backend import artist_catalog as catalog
+    from backend import artist_catalog as catalog, fkcensor
 
     target = _yandex_target(url)
     if target is None:
@@ -246,8 +250,12 @@ def parse_yandex_import(url: str):
     client = get_yandex_client()
     release = None
     if kind == "track":
-        rows = client.tracks([parts[0]], timeout=15) or []
-        objects = [(parts[0], item) for item in rows if item and str(item.id) == parts[0]]
+        try:
+            rows = client.tracks([parts[0]], timeout=15) or []
+        except NotFoundError:
+            rows = []
+        item = next((item for item in rows if item and str(item.id) == parts[0]), None)
+        objects = [(parts[0], item)]
         title = "Трек Яндекс Музыки"
     elif kind == "album":
         get_album = getattr(client, "albums_with_tracks", None) or client.album_with_tracks
@@ -266,7 +274,21 @@ def parse_yandex_import(url: str):
         try:
             track = catalog.read_source_track(item, 1, len(tracks) + 1)
         except (AttributeError, ValueError):
-            continue
+            replacement = fkcensor.lookup_recording(track_id)
+            if replacement is None:
+                continue
+            title_hint = getattr(item, "title", None)
+            version_hint = getattr(item, "version", None)
+            warning = getattr(item, "content_warning", None) or ("Explicit" if getattr(item, "explicit", False) else "")
+            duration_hint = getattr(item, "duration_ms", None)
+            track = catalog.CatalogTrack(
+                1, len(tracks) + 1, track_id,
+                (title_hint.strip() if isinstance(title_hint, str) else "") or replacement.title,
+                (version_hint.strip() if isinstance(version_hint, str) else "") or replacement.version,
+                warning.strip() if isinstance(warning, str) else "", replacement.credits,
+                duration_hint if type(duration_hint) is int and duration_hint > 0 else replacement.duration_ms,
+                None, catalog.cover_url(getattr(item, "cover_uri", None)) or catalog.cover_url(replacement.cover_uri),
+            )
         if track.id != track_id:
             continue
         albums = [

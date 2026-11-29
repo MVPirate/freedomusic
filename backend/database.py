@@ -17,13 +17,15 @@ import aiosqlite
 from backend.artist_catalog_store import (
     APPROVED_RECORDING_SQL, ARTIST_CATALOG_SCHEMA, ARTIST_IMPORT_INDEXES, ARTIST_IMPORT_ITEMS_TABLE,
     ARTIST_IMPORT_ALTERNATIVES_SCHEMA, ARTIST_IMPORT_SCHEMA, BIND_RECORDING_SQL, CATALOG_DB_PATH, RECORDING_SCHEMA,
-    SAVE_RECORDING_SQL,
+    RECORDING_COVER_SQL, SAVE_RECORDING_SQL,
     SAVE_RELEASE_MEMBER_SQL, artist_credit_keys, metadata_key, matches_artist_page, split_artist_credits,
 )
 from backend.config import ADMIN_ID
+from backend.fkcensor import AUDIO_SOURCE as FKCENSOR_SOURCE, is_audio_url as is_fkcensor_audio_url
 from backend.moderation_store import SCHEMA as MODERATION_SCHEMA
 
 DB_PATH: str = str(CATALOG_DB_PATH)
+YANDEX_IMPORT_REWARD = 5
 LIKED_PLAYLIST_TITLE = "❤️ Мне нравится"
 TOPIC_LEASE_SECONDS = 60
 PROFILE_DECORATIONS = {
@@ -194,6 +196,13 @@ async def init_mini_app_schema() -> None:
         await conn.executescript(MINI_APP_SCHEMA)
         await conn.executescript(ARTIST_CATALOG_SCHEMA)
         await conn.executescript(RECORDING_SCHEMA)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS yandex_import_wait (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                reason TEXT NOT NULL,
+                retry_at REAL NOT NULL
+            )
+        """)
         await conn.executescript(ARTIST_IMPORT_SCHEMA)
         await conn.executescript(MODERATION_SCHEMA)
         await conn.execute("BEGIN IMMEDIATE")
@@ -667,6 +676,11 @@ async def save_yandex_metadata(tracks: list[dict], release, cover=None) -> None:
     async with get_db() as conn:
         await conn.execute("BEGIN IMMEDIATE")
         await conn.executemany(SAVE_RECORDING_SQL, (track["recording"] for track in tracks))
+        await conn.executemany(
+            "UPDATE yandex_recordings SET cover_url = ? WHERE source_id = ? AND cover_url IS NOT ?",
+            ((track["recording"][4], track["source_id"], track["recording"][4])
+             for track in tracks if track["recording"][4]),
+        )
         await conn.executemany(SAVE_RELEASE_MEMBER_SQL, (
             (track["source_id"], *member) for track in tracks for member in track["releases"]
         ))
@@ -779,7 +793,7 @@ async def _bind_import_recording(conn, source_id, track_id):
 
 
 async def save_yandex_import(source_id, user_id, artist, title, original_duration, destination, position,
-                             liked_after, *, audio=None):
+                             liked_after, *, audio=None, auto_approve=False):
     digest = await asyncio.to_thread(_compute_file_hash, audio[0], title, artist, user_id) if audio else None
     async with get_db() as conn:
         await conn.execute("BEGIN IMMEDIATE")
@@ -817,6 +831,7 @@ async def save_yandex_import(source_id, user_id, artist, title, original_duratio
             ))
             track_id = cursor.lastrowid
             await conn.execute("INSERT INTO yandex_import_submissions VALUES (?, ?)", (track_id, source_id))
+            await conn.execute("INSERT INTO yandex_import_reward_queue VALUES (?, ?)", (track_id, user_id))
             new_audio = bool(path)
         like_added = False
         if destination == "liked":
@@ -826,13 +841,100 @@ async def save_yandex_import(source_id, user_id, artist, title, original_duratio
                 INSERT OR IGNORE INTO yandex_import_destinations(track_id, user_id, destination, position)
                 VALUES (?, ?, ?, ?)
             """, (track_id, user_id, str(destination), position))
+        status = "pending"
+        reward = 0
+        if auto_approve and new_audio and not (pending and pending["complaint_count"]):
+            async with conn.execute("SELECT user_id FROM yandex_import_reward_queue WHERE track_id = ?",
+                                    (track_id,)) as cursor:
+                recipient = await cursor.fetchone()
+            if recipient and recipient["user_id"] == user_id:
+                reward = YANDEX_IMPORT_REWARD
+            track_id = await _update_track_status(conn, track_id, "approved", None)
+            status = "approved"
         await conn.commit()
-        return {"id": track_id, "status": "pending", "new_audio": new_audio, "import_like_added": like_added}
+        snapshot = dict(pending) if audio is None and pending_has_file else {}
+        return dict(snapshot, id=track_id, status=status, new_audio=new_audio, import_like_added=like_added,
+                    reward=reward)
+
+
+async def approve_reviewed_yandex_import(candidate: dict, *, replacement=None, reward_for=None) -> int | tuple[int, int] | None:
+    """Publish only if the reviewed file and its import link are still current."""
+    if replacement:
+        path, url, bitrate, duration = replacement
+        digest = await asyncio.to_thread(_compute_file_hash, path, candidate["title"], candidate["artist"], 0)
+    async with get_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        async with conn.execute("""
+            SELECT 1 FROM tracks t JOIN yandex_import_submissions s ON s.track_id = t.id
+            WHERE t.id = ? AND t.status = 'pending' AND t.media_revision = ?
+              AND t.file_path IS ? AND t.source_url IS ? AND s.source_id = ?
+              AND t.artist = ? AND t.title = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM track_complaints c WHERE c.track_id = t.id AND c.resolved_at IS NULL
+              )
+        """, (candidate["id"], candidate["media_revision"], candidate["file_path"], candidate["source_url"],
+              candidate["source_id"], candidate["artist"], candidate["title"])) as cursor:
+            if not await cursor.fetchone():
+                return None
+        if replacement:
+            async with conn.execute(APPROVED_RECORDING_SQL, (candidate["source_id"],)) as cursor:
+                if await cursor.fetchone():
+                    return None
+            await conn.execute("""
+                UPDATE tracks SET file_path = ?, file_hash = ?, source_url = ?, source = ?,
+                    bitrate = ?, duration = ?, file_id = NULL, media_revision = media_revision + 1
+                WHERE id = ?
+            """, (path, digest, url, _import_audio_source(url), bitrate, duration, candidate["id"]))
+        reward = 0
+        if reward_for is not None:
+            async with conn.execute("SELECT user_id FROM yandex_import_reward_queue WHERE track_id = ?",
+                                    (candidate["id"],)) as cursor:
+                recipient = await cursor.fetchone()
+            if recipient and recipient["user_id"] == reward_for:
+                reward = YANDEX_IMPORT_REWARD
+        track_id = await _update_track_status(conn, candidate["id"], "approved", None)
+        await conn.commit()
+        return (track_id, reward if track_id == candidate["id"] else 0) if reward_for is not None else track_id
+
+
+async def save_yandex_import_wait(track_id, reason, retry_at=0):
+    async with get_db() as conn:
+        if reason:
+            await conn.execute("""
+                INSERT INTO yandex_import_wait(track_id,reason,retry_at)
+                SELECT id,?,? FROM tracks WHERE id=? AND status='pending'
+                ON CONFLICT(track_id) DO UPDATE SET reason=excluded.reason,retry_at=excluded.retry_at
+            """, (reason, retry_at, track_id))
+        else:
+            await conn.execute("DELETE FROM yandex_import_wait WHERE track_id=?", (track_id,))
+        await conn.commit()
+
+
+async def get_yandex_import_wait(track_id):
+    async with get_db() as conn, conn.execute("""
+        SELECT w.reason,w.retry_at FROM yandex_import_wait w JOIN tracks t ON t.id=w.track_id
+        WHERE w.track_id=? AND t.status='pending'
+    """, (track_id,)) as cursor:
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def yandex_import_statuses(track_ids):
+    placeholders = ",".join("?" for _ in track_ids)
+    async with get_db() as conn, conn.execute(f"""
+        SELECT t.id, CASE WHEN t.status='pending' AND w.track_id IS NOT NULL
+                         THEN 'waiting_source' ELSE t.status END
+        FROM tracks t LEFT JOIN yandex_import_wait w ON w.track_id=t.id
+        WHERE t.id IN ({placeholders})
+    """, tuple(track_ids)) as cursor:
+        return dict(await cursor.fetchall())
 
 
 def _import_audio_source(source_url):
     if not source_url:
         return "failed_download"
+    if is_fkcensor_audio_url(source_url):
+        return FKCENSOR_SOURCE.lower()
     return "hitmo" if "hitmo" in source_url.lower() else "soundcloud"
 
 async def import_playlist(user_id: int, source_url: str, source_type: str, is_paid: bool) -> dict[str, Any]:
@@ -1012,72 +1114,94 @@ async def get_pending_tracks(limit: int = 10) -> list[dict[str, Any]]:
 async def update_track_status(track_id: int, new_status: str, admin_id: int) -> int | None:
     async with get_db() as conn:
         await conn.execute("BEGIN IMMEDIATE")
-        async with conn.execute(
-            """SELECT t.status, t.bitrate, t.uploaded_by, t.pending_playlist_id, t.pending_position,
-                      t.file_path, s.source_id
-               FROM tracks t LEFT JOIN yandex_import_submissions s ON s.track_id = t.id WHERE t.id = ?""",
-            (track_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is None:
-            return
-
-        quality = 'none'
-        published_id = track_id
-        if new_status == 'approved':
-            quality = 'Verified+' if not row["source_id"] and (row["bitrate"] or 0) >= 320 else 'Verified'
-            destination = row["pending_playlist_id"]
-            position = row["pending_position"]
-            if row["source_id"]:
-                async with conn.execute(APPROVED_RECORDING_SQL, (row["source_id"],)) as cursor:
-                    existing = await cursor.fetchone()
-                if existing:
-                    published_id = existing["id"]
-                elif not row["file_path"] or not os.path.isfile(row["file_path"]):
-                    raise ValueError("Для одобрения нужен доступный аудиофайл.")
-                async with conn.execute("""
-                    SELECT user_id, destination, position FROM yandex_import_destinations WHERE track_id = ?
-                """, (track_id,)) as cursor:
-                    for pending in await cursor.fetchall():
-                        await _apply_import_destination(conn, published_id, pending["user_id"],
-                                                        pending["destination"], pending["position"], [])
-                await conn.execute("DELETE FROM yandex_import_destinations WHERE track_id = ?", (track_id,))
-                if published_id != track_id:
-                    async with conn.execute("SELECT user_id FROM likes WHERE track_id = ?", (track_id,)) as cursor:
-                        followers = await cursor.fetchall()
-                    await conn.execute("UPDATE OR IGNORE likes SET track_id = ? WHERE track_id = ?",
-                                       (published_id, track_id))
-                    await conn.execute("DELETE FROM likes WHERE track_id = ?", (track_id,))
-                    for follower in followers:
-                        await _sync_liked_playlist(conn, follower["user_id"])
-                    await conn.execute("UPDATE tracks SET status = 'rejected', verified_by = ? WHERE id = ?",
-                                       (admin_id, track_id))
-                    await _stop_sync_track(conn, track_id)
-                    await conn.commit()
-                    return published_id
-            await _apply_import_destination(conn, track_id, row["uploaded_by"], destination, position, [])
-            await conn.execute(
-                "UPDATE tracks SET pending_playlist_id = NULL, pending_position = 0 WHERE id = ?",
-                (track_id,),
-            )
-
-        await conn.execute("UPDATE tracks SET status = ?, verified_by = ?, quality_status = ? WHERE id = ?", (new_status, admin_id, quality, track_id))
-        if new_status == "approved" and row["status"] != "approved":
-            if row["source_id"]:
-                await _bind_import_recording(conn, row["source_id"], track_id)
-            await conn.execute("""
-                UPDATE playlist_sync_tracks SET state = 'recheck', retry_at = 0
-                WHERE track_id = ? AND state IN ('pending', 'unavailable', 'rejected', 'verified')
-            """, (track_id,))
-            # Запрос оффлайн-темы через API мог обновить копию, пока трек был на модерации.
-            async with conn.execute("SELECT user_id FROM likes WHERE track_id = ?", (track_id,)) as cursor:
-                users = await cursor.fetchall()
-            for user in users:
-                await _sync_liked_playlist(conn, user["user_id"])
-        elif new_status == "rejected":
-            await _stop_sync_track(conn, track_id)
+        published_id = await _update_track_status(conn, track_id, new_status, admin_id)
         await conn.commit()
-        return published_id if new_status == "approved" else None
+        return published_id
+
+
+async def _settle_yandex_import_reward(conn, track_id: int, *, award: bool) -> None:
+    async with conn.execute("SELECT user_id FROM yandex_import_reward_queue WHERE track_id = ?",
+                            (track_id,)) as cursor:
+        row = await cursor.fetchone()
+    if row:
+        await conn.execute("DELETE FROM yandex_import_reward_queue WHERE track_id = ?", (track_id,))
+    if row and award:
+        user_id = row["user_id"]
+        amount = YANDEX_IMPORT_REWARD
+        await conn.execute(POINTS_WITH_XP_SQL, (amount, amount, user_id))
+        await conn.execute(POINTS_TRANSACTION_SQL, (user_id, amount, "import_track"))
+        async with conn.execute("SELECT xp FROM users WHERE id = ?", (user_id,)) as cursor:
+            xp = (await cursor.fetchone())["xp"]
+        await conn.execute("UPDATE users SET level = ? WHERE id = ?", (get_level_by_points(int(xp)), user_id))
+
+
+async def _update_track_status(conn, track_id: int, new_status: str, admin_id: int | None) -> int | None:
+    async with conn.execute(
+        """SELECT t.status, t.bitrate, t.uploaded_by, t.pending_playlist_id, t.pending_position,
+                  t.file_path, s.source_id
+           FROM tracks t LEFT JOIN yandex_import_submissions s ON s.track_id = t.id WHERE t.id = ?""",
+        (track_id,),
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        return
+
+    quality = 'none'
+    published_id = track_id
+    if new_status == 'approved':
+        quality = 'Verified+' if not row["source_id"] and (row["bitrate"] or 0) >= 320 else 'Verified'
+        destination = row["pending_playlist_id"]
+        position = row["pending_position"]
+        if row["source_id"]:
+            async with conn.execute(APPROVED_RECORDING_SQL, (row["source_id"],)) as cursor:
+                existing = await cursor.fetchone()
+            if existing:
+                published_id = existing["id"]
+            elif not row["file_path"] or not os.path.isfile(row["file_path"]):
+                raise ValueError("Для одобрения нужен доступный аудиофайл.")
+            async with conn.execute("""
+                SELECT user_id, destination, position FROM yandex_import_destinations WHERE track_id = ?
+            """, (track_id,)) as cursor:
+                for pending in await cursor.fetchall():
+                    await _apply_import_destination(conn, published_id, pending["user_id"],
+                                                    pending["destination"], pending["position"], [])
+            await conn.execute("DELETE FROM yandex_import_destinations WHERE track_id = ?", (track_id,))
+            if published_id != track_id:
+                async with conn.execute("SELECT user_id FROM likes WHERE track_id = ?", (track_id,)) as cursor:
+                    followers = await cursor.fetchall()
+                await conn.execute("UPDATE OR IGNORE likes SET track_id = ? WHERE track_id = ?",
+                                   (published_id, track_id))
+                await conn.execute("DELETE FROM likes WHERE track_id = ?", (track_id,))
+                for follower in followers:
+                    await _sync_liked_playlist(conn, follower["user_id"])
+                await conn.execute("UPDATE tracks SET status = 'rejected', verified_by = ? WHERE id = ?",
+                                   (admin_id, track_id))
+                await _stop_sync_track(conn, track_id)
+                await _settle_yandex_import_reward(conn, track_id, award=False)
+                return published_id
+        await _apply_import_destination(conn, track_id, row["uploaded_by"], destination, position, [])
+        await conn.execute(
+            "UPDATE tracks SET pending_playlist_id = NULL, pending_position = 0 WHERE id = ?",
+            (track_id,),
+        )
+
+    await conn.execute("UPDATE tracks SET status = ?, verified_by = ?, quality_status = ? WHERE id = ?", (new_status, admin_id, quality, track_id))
+    if new_status == "approved" and row["status"] != "approved":
+        if row["source_id"]:
+            await _bind_import_recording(conn, row["source_id"], track_id)
+            await _settle_yandex_import_reward(conn, track_id, award=True)
+        await conn.execute("""
+            UPDATE playlist_sync_tracks SET state = 'recheck', retry_at = 0
+            WHERE track_id = ? AND state IN ('pending', 'unavailable', 'rejected', 'verified')
+        """, (track_id,))
+        # Запрос оффлайн-темы через API мог обновить копию, пока трек был на модерации.
+        async with conn.execute("SELECT user_id FROM likes WHERE track_id = ?", (track_id,)) as cursor:
+            users = await cursor.fetchall()
+        for user in users:
+            await _sync_liked_playlist(conn, user["user_id"])
+    elif new_status == "rejected":
+        await _stop_sync_track(conn, track_id)
+    return published_id if new_status == "approved" else None
 
 # ============================================================
 # ОБНОВЛЁННЫЙ SEARCH_TRACKS (безопасный FTS5)
@@ -1108,6 +1232,18 @@ async def get_track_by_id(track_id: int, *, approved_only: bool = False) -> dict
         async with conn.execute(query, (track_id,)) as cursor:
             row = await cursor.fetchone()
             return dict(row) if row else None
+
+
+async def get_yandex_track_cover_url(track_id: int) -> str | None:
+    async with get_db() as conn, conn.execute(f"""
+        SELECT {RECORDING_COVER_SQL} AS artwork FROM yandex_recordings r
+        LEFT JOIN yandex_import_submissions s ON s.track_id = ? AND s.source_id = r.source_id
+        WHERE r.track_id = ? AND artwork IS NOT NULL
+        ORDER BY s.track_id IS NOT NULL DESC, r.source_id
+        LIMIT 1
+    """, (track_id, track_id)) as cursor:
+        row = await cursor.fetchone()
+        return row["artwork"] if row else None
 
 async def increment_track_download(track_id: int) -> None:
     async with get_db() as conn:
@@ -1597,6 +1733,7 @@ async def sync_liked_playlist(user_id: int) -> int:
 
 async def get_import_liked_tracks(user_id: int) -> dict[tuple[str, str], int]:
     async with get_db() as conn:
+        await conn.create_function("local_file_exists", 1, lambda path: bool(path) and os.path.isfile(path))
         async with conn.execute(
             """SELECT t.artist_norm, t.title, t.id
                FROM likes l JOIN tracks t ON t.id = l.track_id
@@ -1610,7 +1747,9 @@ async def get_import_liked_tracks(user_id: int) -> dict[tuple[str, str], int]:
             JOIN yandex_recordings y ON y.track_id = l.track_id WHERE l.user_id = ?
             UNION
             SELECT s.source_id, s.track_id FROM likes l
-            JOIN yandex_import_submissions s ON s.track_id = l.track_id WHERE l.user_id = ?
+            JOIN yandex_import_submissions s ON s.track_id = l.track_id
+            JOIN tracks t ON t.id = s.track_id
+            WHERE l.user_id = ? AND (t.status = 'approved' OR (t.status = 'pending' AND local_file_exists(t.file_path)))
         """, (user_id, user_id)) as cursor:
             result.update({("yandex", row["source_id"]): row["track_id"] for row in await cursor.fetchall()})
         return result

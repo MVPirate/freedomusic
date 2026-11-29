@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -27,6 +28,7 @@ PAGE_SIZE = 50
 REQUEST_TIMEOUT = 15
 MAX_COVER_BYTES = 512 * 1024
 DURATION_TOLERANCE_MS = 2000
+logger = logging.getLogger(__name__)
 
 
 def yandex_path_id(url: str, pattern: str) -> str | None:
@@ -73,7 +75,7 @@ def cover_url(uri: str | None) -> str | None:
             parsed = urlsplit("https://" + uri.replace("%%", "300x300"))
     except ValueError:
         return None
-    if parsed.netloc.lower() in {"avatars.yandex.net", "avatars.mds.yandex.net"}:
+    if parsed.netloc.lower() in {"avatars.yandex.net", "avatars.mds.yandex.net", "music-avatars.music.yandex.net"}:
         return urlunsplit(("https", parsed.netloc, parsed.path, parsed.query, ""))
     return None
 
@@ -95,6 +97,24 @@ def fetch_cover(url: str) -> tuple[bytes, str] | None:
     return None
 
 
+def apply_import_cover(file_path: str, image: tuple[bytes, str] | None) -> None:
+    """Use Yandex artwork for imported audio, or remove the provider's artwork."""
+    from mutagen.id3 import ID3, ID3NoHeaderError
+    from backend.downloader import embed_cover_bytes
+
+    if image and embed_cover_bytes(file_path, image[0]):
+        return
+    try:
+        tags = ID3(file_path)
+        if tags.getall("APIC"):
+            tags.delall("APIC")
+            tags.save(file_path)
+    except ID3NoHeaderError:
+        pass
+    except (OSError, ValueError) as exc:
+        logger.warning("Не удалось убрать обложку источника из %s: %s", file_path, exc)
+
+
 @dataclass(frozen=True)
 class CatalogTrack:
     disc: int
@@ -106,6 +126,7 @@ class CatalogTrack:
     credits: tuple[tuple[str, str], ...]
     duration_ms: int | None
     isrc: str | None
+    image_url: str | None = None
 
     @property
     def display_title(self) -> str:
@@ -143,11 +164,12 @@ def read_source_track(item, disc: int, position: int) -> CatalogTrack:
         (getattr(item, "version", None) or "").strip(), warning, credits,
         duration if isinstance(duration, int) and duration > 0 else None,
         isrc if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}", isrc) else None,
+        cover_url(getattr(item, "cover_uri", None)),
     )
 
 
 def recording_values(track: CatalogTrack, image: str | None = None) -> tuple:
-    return track.id, track.display_title, track.duration_ms, json.dumps(track.credits, ensure_ascii=False), image
+    return track.id, track.display_title, track.duration_ms, json.dumps(track.credits, ensure_ascii=False), track.image_url or image
 
 
 def save_recording_metadata(conn, tracks, releases):

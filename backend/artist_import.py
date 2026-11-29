@@ -16,15 +16,18 @@ from mutagen.mp3 import MP3, error as MP3Error
 from backend.track_duplicates import merge_duplicate
 from backend import artist_catalog as catalog, database as db
 from backend.artist_catalog_store import (
-    APPROVED_RECORDING_SQL, AUTO_REVIEW_TOLERANCE_MS, BIND_RECORDING_SQL, ArtistImportMatch, artist_credit_keys,
+    APPROVED_RECORDING_SQL, AUTO_REVIEW_TOLERANCE_MS, BIND_RECORDING_SQL, RECORDING_COVER_SQL,
+    ArtistImportMatch, artist_credit_keys,
     metadata_key, recording_title_key, requires_exact_metadata, split_artist_credits,
 )
 from backend.config import ADMIN_ID
 from backend.downloader import (
-    check_soundcloud_metadata, download_track_smart, embed_cover_bytes, fix_audio_tags, is_soundcloud_url,
+    check_soundcloud_metadata, download_track_smart, fix_audio_tags, is_soundcloud_url,
 )
 from backend.hitmo_parser import check_hitmo_metadata, download_from_hitmo, duration_ok
 from backend.parser import get_yandex_client
+from backend import fkcensor
+from backend.import_runtime import catalog_state, transient
 
 logger = logging.getLogger(__name__)
 STAGING_DIR = Path(__file__).resolve().parent.parent / "uploads" / "artist-import"
@@ -320,7 +323,31 @@ async def save_search_result(item: dict, audio: AudioCandidate | None, issue=Non
         return bool(cursor.rowcount)
 
 
+async def postpone_search(item, issue):
+    async with db.get_db() as conn:
+        await conn.execute(
+            """UPDATE artist_import_items SET lease_until = ?, issue = ?
+               WHERE id = ? AND attempt = ? AND state = 'searching'""",
+            (int(time.time()) + (120 if "cooldown" in issue or "http_4" in issue else 30),
+             issue, item["id"], item["attempt"]),
+        )
+        await conn.commit()
+
+
 async def search_audio(item: dict) -> None:
+    state = catalog_state()
+    scope = f"recording:{item['source_id']}"
+    token = state.claim(scope)
+    if token is None:
+        await postpone_search(item, "recording_busy")
+        return
+    try:
+        await _search_audio(item)
+    finally:
+        state.release(scope, token)
+
+
+async def _search_audio(item: dict) -> None:
     destination = staged_path(item["id"])
     alternate_path = None
     keep = False
@@ -330,33 +357,50 @@ async def search_audio(item: dict) -> None:
         title = recording_title_key(item["title"]) if mode else item["title"]
         match = ArtistImportMatch(item["artist"], title, item["duration_ms"]) if mode else None
         match_options = {"candidate_match": match} if match else {}
+        replacement_issue = None
+        replacement = False
         if item["hitmo_only"]:
             path, error, url = await download_from_hitmo(
-                item["artist"], title, destination.parent, seconds, prefer_uncensored=True, **match_options,
+                item["artist"], title, destination.parent, seconds, prefer_uncensored=True,
+                embed_provider_cover=False, **match_options,
             )
         else:
-            path, error, url = await download_track_smart(
-                {"artist": item["artist"], "title": title, "duration": seconds},
-                uploads_dir=destination.parent, prefer_uncensored=True, **match_options,
+            path, replacement_issue, url = await fkcensor.download_replacement(
+                item["source_id"], item["title"], item["duration_ms"], destination,
             )
+            replacement = bool(path)
+            error = None
+            if not replacement:
+                path, error, url = await download_track_smart(
+                    {"artist": item["artist"], "title": title, "duration": seconds},
+                    uploads_dir=destination.parent, prefer_uncensored=True, add_fallback_cover=False, **match_options,
+                )
         if not path:
-            await save_search_result(item, None, error or "not_found")
+            issue = error or "not_found"
+            if replacement_issue:
+                issue = f"FkCensorData: {replacement_issue} · {issue}"
+            if transient(issue):
+                await postpone_search(item, issue)
+            else:
+                await save_search_result(item, None, issue)
             return
-        Path(path).replace(destination)
+        if Path(path) != destination:
+            Path(path).replace(destination)
+        source = fkcensor.AUDIO_SOURCE if replacement else "SoundCloud" if is_soundcloud_url(url or "") else "Hitmo"
         candidate = await asyncio.to_thread(
-            prepare_audio, destination, item, "SoundCloud" if is_soundcloud_url(url or "") else "Hitmo", url,
+            prepare_audio, destination, item, source, url,
         )
-        if not mode and seconds and not duration_ok(candidate.duration, seconds):
+        if not replacement and not mode and seconds and not duration_ok(candidate.duration, seconds):
             await save_search_result(item, None, "wrong_version")
             return
         async with db.get_db() as conn, conn.execute(
-            "SELECT cover_url FROM yandex_recordings WHERE source_id = ?", (item["source_id"],),
+            f"SELECT {RECORDING_COVER_SQL} AS cover_url FROM yandex_recordings r WHERE r.source_id = ?",
+            (item["source_id"],),
         ) as cursor:
             recording = await cursor.fetchone()
-        if recording and catalog.cover_url(recording["cover_url"]):
-            image = await asyncio.to_thread(catalog.fetch_cover, recording["cover_url"])
-            if image:
-                await asyncio.to_thread(embed_cover_bytes, candidate.path, image[0])
+        image_url = recording["cover_url"] if recording else None
+        image = await asyncio.to_thread(catalog.fetch_cover, image_url) if catalog.cover_url(image_url) else None
+        await asyncio.to_thread(catalog.apply_import_cover, candidate.path, image)
         issue = None
         alternative = None
         difference = (abs(candidate.duration_ms - item["duration_ms"])
@@ -366,7 +410,7 @@ async def search_audio(item: dict) -> None:
                 issue = "unknown_duration"
             elif difference > AUTO_REVIEW_TOLERANCE_MS:
                 issue = "duration_difference"
-            elif requires_exact_metadata(item["title"]) and not match.confirmed:
+            elif not replacement and requires_exact_metadata(item["title"]) and not match.confirmed:
                 issue = "unconfirmed_metadata"
             if candidate.source == "SoundCloud" and difference is not None and difference > 30000:
                 alternate_path = staged_path(item["id"])
@@ -374,11 +418,12 @@ async def search_audio(item: dict) -> None:
                     hitmo_match = ArtistImportMatch(item["artist"], title, item["duration_ms"])
                     path, _, hitmo_url = await download_from_hitmo(
                         item["artist"], title, alternate_path.parent, seconds,
-                        prefer_uncensored=True, candidate_match=hitmo_match,
+                        prefer_uncensored=True, candidate_match=hitmo_match, embed_provider_cover=False,
                     )
                     if path:
                         Path(path).replace(alternate_path)
                         alternative = await asyncio.to_thread(prepare_audio, alternate_path, item, "Hitmo", hitmo_url)
+                        await asyncio.to_thread(catalog.apply_import_cover, alternative.path, image)
                 except Exception:
                     logger.exception("Не удалось подготовить альтернативу Hitmo для заявки %s", item["id"])
                 if alternative is None:

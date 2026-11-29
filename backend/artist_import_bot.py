@@ -25,6 +25,7 @@ from backend.artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
 from backend.config import ADMIN_ID
 from backend.moderation_menu import render_panel
 from backend.downloader import download_from_soundcloud_url, is_soundcloud_url
+from backend import fkcensor
 
 logger = logging.getLogger(__name__)
 PREFIX = "yaimp"
@@ -117,11 +118,13 @@ async def command_import(message: Message, command: CommandObject) -> None:
             return
         token = uuid4().hex[:16]
         DRAFT[admin] = (token, plan)
+        search_sources = ("Бот проверит FkCensorData, затем SoundCloud и Hitmo. " if fkcensor.enabled()
+                          else "Бот поищет аудио в SoundCloud и Hitmo. ")
         await progress.edit_text(
             f"<b>{short(plan.source_name)}</b> · Яндекс Музыка #{plan.artist_id}\n"
             f"Страница FreeDom Music — <b>{short(plan.local_name)}</b>\n"
             f"Релизов: {len(plan.releases)} · записей: {len(plan.tracks)}\n\n"
-            "Бот поищет аудио в SoundCloud и Hitmo. "
+            f"{search_sources}"
             f"Допуск автомодерации по длительности — ±{AUTO_REVIEW_TOLERANCE_TEXT} с. "
             "Для треков с указанной версией (например, Live или Remix) нужно точное совпадение метаданных. "
             "Если трек уже в базе, "

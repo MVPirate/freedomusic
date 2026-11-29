@@ -130,6 +130,10 @@ RECORDING_SCHEMA = """
         source_id TEXT NOT NULL REFERENCES yandex_recordings(source_id)
     );
     CREATE INDEX IF NOT EXISTS idx_yandex_import_submissions_source ON yandex_import_submissions(source_id);
+    CREATE TABLE IF NOT EXISTS yandex_import_reward_queue (
+        track_id INTEGER PRIMARY KEY REFERENCES yandex_import_submissions(track_id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS yandex_import_destinations (
         track_id INTEGER NOT NULL REFERENCES yandex_import_submissions(track_id) ON DELETE CASCADE,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -183,6 +187,15 @@ SAVE_RELEASE_MEMBER_SQL = """
         cover_url = COALESCE(excluded.cover_url, cover_url)
 """
 
+RECORDING_COVER_SQL = """
+    COALESCE(NULLIF(r.cover_url, ''), (
+        SELECT rel.cover_url FROM yandex_recording_releases rel
+        WHERE rel.source_id = r.source_id AND NULLIF(rel.cover_url, '') IS NOT NULL
+        ORDER BY rel.album_id
+        LIMIT 1
+    ))
+"""
+
 APPROVED_RECORDING_SQL = """
     SELECT t.* FROM yandex_recordings y JOIN tracks t ON t.id = y.track_id
     WHERE y.source_id = ? AND t.status = 'approved'
@@ -201,21 +214,67 @@ _CONTENT_WARNING = re.compile(
     r"\s*(?:\((?:explicit|с (?:использованием|содержанием) ненормативной лексики|ненормативная лексика)\)"
     r"|\[(?:explicit|с (?:использованием|содержанием) ненормативной лексики|ненормативная лексика)\])$"
 )
+_UNCENSORED_SUFFIX = re.compile(
+    r"\s*(?:\((?:без (?:цензуры|запиков)|uncensored)\)|\[(?:без (?:цензуры|запиков)|uncensored)\])$"
+    r"|\s+(?:[-–—]\s+)?(?:без (?:цензуры|запиков)|uncensored)$"
+)
 _VERSION_SUFFIX = re.compile(r"^(.*)\s*(?:\(([^()]+)\)|\[([^\[\]]+)\]|\s+[-–—]\s+([^()\[\]]+))$")
 _VERSION_MARKER = re.compile(
     r"\b(?:radio edit|clean|clear|live|remix|ремикс|acoustic|акустическая версия|instrumental|remaster(?:ed)?|"
-    r"концертная версия)\b"
+    r"концертная версия|slowed(?: down)?|sped up|speed up|bootleg|mashup)\b"
 )
+_FEATURE_MARKER = r"(?:feat\.?|ft\.?|featuring|при\s+уч(?:\.|астии)?|п\.у\.)\s+"
+_FEATURE_CREDIT = re.compile(
+    rf"\s*\({_FEATURE_MARKER}([^()\[\]]+)\)|"
+    rf"\s*\[{_FEATURE_MARKER}([^()\[\]]+)\]|"
+    rf"\s+{_FEATURE_MARKER}([^()\[\]]+)$",
+    re.IGNORECASE,
+)
+_PRODUCER_CREDIT = re.compile(r"\s*\((?:prod\.?\s+(?:by\s+)?|produced by\s+)([^()]+)\)$", re.IGNORECASE)
+_PARENTHETICAL_CREDIT = re.compile(r"\s*\(([^()]+)\)$")
+_TITLE_SLASH_SEPARATOR = re.compile(r"(?<=\w)\s+/\s+(?=\w)")
+_DOTTED_ARTIST_INITIALS = re.compile(r"(?:[a-z]\.)+[a-z]\.?")
+_QUOTED_TITLE_LETTER = re.compile(r"(?<!\w)(['\"])([a-z])\1(?!\w)")
+_UPLOAD_SUFFIX = re.compile(r"\s*(?:\[(?:official music(?: video)?|official audio|lyrics)\]|"
+                            r"\((?:official music(?: video)?|official audio|lyrics)\)|\.mp3)$")
+
+
+def _comparison_title(title: str) -> str:
+    key = recording_title_key(title)
+    while (clean := _UPLOAD_SUFFIX.sub("", key)) != key:
+        key = clean
+    key = re.sub(r"^\d{1,2}\.\s+(?=\D)", "", key)
+    key = re.sub(r"(?<=\w),(?!\w)", "", key)
+    key = _QUOTED_TITLE_LETTER.sub(r"\2", key)
+    return re.sub(r"\s*[-–—]\s*", "-", key)
+
+
+def _without_producer_credit(title: str) -> str:
+    credit = _PRODUCER_CREDIT.search(title)
+    if credit and not _VERSION_MARKER.search(credit[1]):
+        return title[:credit.start()].rstrip()
+    return title
+
+
+def _title_and_featured_artists(title: str) -> tuple[str, set[str]]:
+    featured = set()
+
+    def collect_credits(match: re.Match) -> str:
+        featured.update(artist_credit_keys(next(group for group in match.groups() if group is not None)))
+        return ""
+
+    return _FEATURE_CREDIT.sub(collect_credits, title), featured
 
 
 def requires_exact_metadata(title: str) -> bool:
-    suffix = _VERSION_SUFFIX.fullmatch(recording_title_key(title))
+    plain_title, _ = _title_and_featured_artists(recording_title_key(title))
+    suffix = _VERSION_SUFFIX.fullmatch(recording_title_key(_without_producer_credit(plain_title)))
     return bool(suffix and _VERSION_MARKER.search(next(label for label in suffix.groups()[1:] if label is not None)))
 
 
 def recording_title_key(title: str) -> str:
     key = metadata_key(title)
-    while (clean := _CONTENT_WARNING.sub("", key)) != key:
+    while (clean := _UNCENSORED_SUFFIX.sub("", _CONTENT_WARNING.sub("", key))) != key:
         key = clean
     suffix = _VERSION_SUFFIX.fullmatch(key)
     if suffix:
@@ -232,16 +291,65 @@ class ArtistImportMatch:
     title: str
     duration_ms: int | None
     confirmed: bool = False
+    excluded_url: str = ""
+    confirmed_only: bool = False
+    diagnostic_id: int | None = None
 
     def matches(self, title: str, artist: str = "") -> bool:
-        expected = recording_title_key(self.title)
-        if artist_credit_keys(artist) == artist_credit_keys(self.artist) and recording_title_key(title) == expected:
-            return True
-        for separator in re.finditer(r"\s+[-–—]\s+", title):
-            if (artist_credit_keys(title[:separator.start()]) == artist_credit_keys(self.artist)
-                    and recording_title_key(title[separator.end():]) == expected):
-                return True
-        return False
+        return self.mismatch(title, artist) is None
+
+    def mismatch(self, title: str, artist: str = "") -> str | None:
+        def normalize_initials(keys: set[str]) -> set[str]:
+            return {key.replace(".", "") if _DOTTED_ARTIST_INITIALS.fullmatch(key) else key for key in keys}
+
+        expected_title, expected_featured = _title_and_featured_artists(recording_title_key(self.title))
+        expected = _comparison_title(_without_producer_credit(expected_title))
+        expected_artists = normalize_initials(artist_credit_keys(self.artist) | expected_featured)
+
+        def compare(candidate_title: str, candidate_artist: str) -> str | None:
+            plain_title, featured = _title_and_featured_artists(_UPLOAD_SUFFIX.sub("", recording_title_key(candidate_title)))
+            primary = artist_credit_keys(re.sub(r"\s+[x×]\s+", ", ", candidate_artist, flags=re.I))
+            plain_title = _without_producer_credit(plain_title)
+            credit = _PARENTHETICAL_CREDIT.search(plain_title)
+            if (credit and len(primary) >= 2 and not _VERSION_MARKER.search(credit[1])
+                    and artist_credit_keys(credit[1]) == primary):
+                plain_title = plain_title[:credit.start()]
+            observed = _comparison_title(plain_title)
+            same_title = observed == expected or (
+                ("/" not in expected and _TITLE_SLASH_SEPARATOR.sub(" ", observed) == expected)
+                or ("/" not in observed and _TITLE_SLASH_SEPARATOR.sub(" ", expected) == observed)
+            )
+            if not same_title:
+                if requires_exact_metadata(expected_title) or requires_exact_metadata(plain_title):
+                    return "version_label_conflict"
+                return "title_mismatch"
+            credits = normalize_initials(primary | featured)
+            missing, extra = expected_artists - credits, credits - expected_artists
+            if missing and extra:
+                return "conflicting_artists"
+            if missing or not primary:
+                return "missing_artists"
+            return "extra_artists" if extra else None
+
+        title = re.sub(r"^\d{1,2}\.\s+(?=\D)", "", title)
+        reason = compare(title, artist)
+        if reason is None:
+            return None
+        credit = _PARENTHETICAL_CREDIT.search(title)
+        if (reason == "title_mismatch" and credit and re.search(_FEATURE_MARKER, credit[1], re.I)
+                and _comparison_title(title[:credit.start()]) == expected):
+            observed_artists = normalize_initials(artist_credit_keys(credit[1]))
+            if expected_artists - observed_artists and observed_artists - expected_artists:
+                return "conflicting_artists"
+        for separator in re.finditer(r"\s*[-–—]\s*", title):
+            left, right = title[:separator.start()], title[separator.end():]
+            for candidate_title, candidate_artist in ((right, left), (left, right)):
+                result = compare(candidate_title, candidate_artist)
+                if result is None:
+                    return None
+                if result != "title_mismatch" and reason in {"title_mismatch", "version_label_conflict"}:
+                    reason = result
+        return reason
 
     def difference(self, seconds: float) -> float:
         return abs(seconds * 1000 - self.duration_ms) if self.duration_ms and seconds else float("inf")

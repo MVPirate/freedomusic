@@ -48,7 +48,7 @@ from backend.database import (
     remove_track_from_playlist, get_playlist_by_id,
     set_playlist_custom_cover, get_similar_artists, get_trending_tracks,
     get_trending_artists, get_artist_tracks, get_artist_albums, get_artist_album, get_artist_album_cover,
-    get_track_artist_pages,
+    get_track_artist_pages, get_yandex_track_cover_url,
     set_track_file_id,
     update_user_settings, buy_theme,
     get_wave_recommendations,
@@ -61,6 +61,7 @@ from backend.database import (
     init_mini_app_schema, set_public_username,
 )
 from backend.display_title import display_title
+from backend.artist_catalog import cover_url as yandex_cover_url
 from backend.import_messages import PLAYLIST_IMPORT_INSTRUCTIONS
 from backend import playlist_sync
 from backend import album_import
@@ -534,6 +535,9 @@ async def api_cover(track_id: int):
     
     track = await get_track_by_id(track_id, approved_only=True)
     if not track: return RedirectResponse(url=fallback_url)
+    official_cover = yandex_cover_url(await get_yandex_track_cover_url(track_id))
+    if official_cover:
+        return RedirectResponse(url=official_cover, headers={"Cache-Control": "no-store"})
 
     cache_dir = Path("uploads/covers")
     cache_dir.mkdir(parents=True, exist_ok=True)

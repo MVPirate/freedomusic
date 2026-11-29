@@ -11,16 +11,18 @@ from datetime import datetime, timedelta, timezone
 from html import escape as esc
 from math import ceil
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
+import os
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from backend.display_title import display_title
-from backend import album_import
-from backend.artist_catalog import fetch_cover
-from backend.artist_catalog_store import metadata_key
+from backend import album_import, fkcensor
+from backend.import_runtime import WORKERS, catalog_state, transient
+from backend.artist_catalog import apply_import_cover, fetch_cover
+from backend.artist_catalog_store import ArtistImportMatch, metadata_key
 from backend.offline import offline_purge_worker, offline_worker
 from backend.playlist_sync import job_active, playlist_sync_worker
 from aiogram import Bot, Dispatcher, F
@@ -60,7 +62,8 @@ from backend.database import (
     get_user_playlists,
     reserve_downloads, refund_downloads, get_import_liked_tracks, move_likes_to_top,
     add_import_like, get_cached_import_keys, normalize_artist, norm_key,
-    find_yandex_track, reuse_import_track, save_yandex_import, save_yandex_metadata,
+    approve_reviewed_yandex_import, find_yandex_track, get_yandex_import_wait, reuse_import_track, save_yandex_import,
+    save_yandex_import_wait, save_yandex_metadata, yandex_import_statuses,
 )
 from backend.playlist_media import TRAILER_MAX_BYTES, upload_playlist_trailer
 from backend.parser import (
@@ -69,7 +72,7 @@ from backend.parser import (
 from backend.downloader import (
     download_track_from_youtube, fix_audio_tags, FFMPEG_PATH, find_soundcloud_link,
     download_from_soundcloud_url, download_from_youtube_url, ensure_track_has_cover,
-    download_track_from_direct_url, download_track_smart, embed_cover_bytes, extract_telegram_thumbnail
+    download_track_from_direct_url, download_track_smart, extract_telegram_thumbnail
 )
 from backend.hitmo_parser import download_from_hitmo, duration_ok, parse_artist_page_hitmo
 
@@ -380,6 +383,7 @@ async def premium_lifecycle_worker() -> None:
 # ОЧЕРЕДЬ СКАЧИВАНИЯ (безопасный воркер с таймаутом)
 # ============================================================
 download_queue = asyncio.Queue()
+ordered_import_queue = asyncio.Queue()
 import_status_tasks: set[asyncio.Task] = set()
 
 @dataclass
@@ -393,6 +397,7 @@ class ImportProgress:
     next_edit_at: float = 0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     track_statuses: dict[int, str] = field(default_factory=dict)
+    yandex: bool = False
 
     async def edit(self, text: str, *, final: bool = False) -> None:
         for attempt in range(2 if final else 1):
@@ -421,11 +426,14 @@ class ImportProgress:
     async def update(self) -> None:
         if self.processed == self.total:
             await asyncio.sleep(max(0, self.next_edit_at - monotonic()))
+            if self.yandex and self.track_statuses:
+                self.track_statuses.update(await yandex_import_statuses(self.track_statuses))
             added = sum(status == "approved" for status in self.track_statuses.values())
             moderation = sum(status == "pending" for status in self.track_statuses.values())
+            waiting = sum(status == "waiting_source" for status in self.track_statuses.values())
             await self.edit(
                 f"✅ Импорт завершен! Добавлено в {esc(self.destination)}: {added}. "
-                f"На модерации: {moderation}.\n"
+                f"На модерации: {moderation}. Ждут источник: {waiting}.\n"
                 f"Вы получили {self.points} поинтов за добавление новых треков",
                 final=True,
             )
@@ -433,6 +441,7 @@ class ImportProgress:
             percent = self.processed * 100 // self.total
             filled = percent // 10
             bar = "▓" * filled + "░" * (10 - filled)
+            self.next_edit_at = monotonic() + 3
             await self.edit(f"⏳ Загрузка: [{bar}] {percent}% ({self.processed}/{self.total})")
 
     async def report(self) -> None:
@@ -461,49 +470,287 @@ async def download_import_audio(artist, title, duration, direct_url=None, skip_s
     return path, source_url, bitrate, actual_duration
 
 
+@dataclass
+class YandexLikeOrder:
+    prior: tuple[int, ...]
+    inserted: dict[int, int] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def save(self, position, args, **options):
+        async with self.lock:
+            predecessors = [*self.prior, *(track_id for index, track_id in sorted(self.inserted.items())
+                                            if index < position)]
+            saved = await save_yandex_import(*args[:-1], predecessors, **options)
+            if saved and saved["import_like_added"]:
+                self.inserted[position] = saved["id"]
+            return saved
+
+
+async def save_yandex_task(task, args, **options):
+    if order := task.get("yandex_like_order"):
+        return await order.save(task["pending_position"], args, **options)
+    return await save_yandex_import(*args, **options)
+
+
 async def process_yandex_import(task, refund):
+    from backend.review_yandex_import import search_once, verify_stored
+
     progress = task["progress"]
     user_id = task["user_id"]
     destination = "liked" if task["liked_after"] is not None else task["pending_playlist_id"]
     args = (task["source_id"], user_id, task["artist"], task["title"], task["original_duration"],
             destination, task["pending_position"], task["liked_after"])
-    saved = await save_yandex_import(*args)
+    if os.getenv("YANDEX_IMPORT_HITMO_RESERVE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return await process_yandex_import_with_reserve(task, args, refund)
+    saved = await save_yandex_task(task, args)
     if saved:
+        if (saved["status"] == "pending" and saved.get("source_url")
+                and not saved.get("complaint_count") and task["reserved"]):
+            candidate = dict(saved, source_id=task["source_id"], cover_url=task.get("cover_url"),
+                             duration_ms=task.get("duration_ms") or (task["original_duration"] or 0) * 1000)
+            review = await verify_stored(candidate, explain=True)
+            if review == "eligible":
+                published = await approve_reviewed_yandex_import(candidate, reward_for=user_id)
+                if published is not None:
+                    published_id, reward = published
+                    saved.update(id=published_id, status="approved")
+                    progress.points += reward
+            elif not transient(review) and review not in {"missing_audio", "unknown_duration"}:
+                replacement = await search_once(candidate, apply=True, allow_fkcensor=fkcensor.enabled(),
+                                                 uploads_dir=UPLOADS_DIR, hold_on_soundcloud=True, reward_for=user_id)
+                if isinstance(replacement, tuple):
+                    replacement, reward = replacement
+                    progress.points += reward
+                if replacement and replacement.startswith("approved_with_"):
+                    saved["status"] = "approved"
+                    await save_yandex_import_wait(saved["id"], None)
+                elif transient(replacement):
+                    await save_yandex_import_wait(saved["id"], replacement, time() + 30)
+                elif replacement != "replacement_error":
+                    await save_yandex_import_wait(saved["id"], None)
+            elif transient(review):
+                from backend.review_yandex_import import soundcloud_retry_at
+
+                await save_yandex_import_wait(saved["id"], review,
+                                             max(time() + 1, soundcloud_retry_at(candidate, catalog_state())))
         await refund()
     elif task["reserved"]:
-        working_dir = UPLOADS_DIR / "yandex-import" / uuid4().hex
-        path, _, url = await download_track_smart(
-            {"artist": task["artist"], "title": task["title"], "duration": task["original_duration"]},
-            uploads_dir=working_dir, prefer_uncensored=True,
-        )
-        bitrate = duration = 0
-        if path:
-            bitrate, duration = await asyncio.to_thread(get_audio_info, Path(path))
-            if not duration or (task["original_duration"] and not duration_ok(duration, task["original_duration"])):
-                Path(path).unlink(missing_ok=True)
-                path = url = None
-                bitrate = duration = 0
-            else:
-                await asyncio.to_thread(fix_audio_tags, path, task["artist"], task["title"])
-                if task["cover_url"]:
-                    cover = await asyncio.to_thread(fetch_cover, task["cover_url"])
-                    if cover:
-                        await asyncio.to_thread(embed_cover_bytes, path, cover[0])
-        saved = await save_yandex_import(*args, audio=(path or "", url, bitrate, duration))
-        if saved["new_audio"]:
-            task["reserved"] = 0
-            await add_points(user_id, 5, "import_track")
-            progress.points += 5
-        else:
-            if path:
-                Path(path).unlink(missing_ok=True)
+        state = catalog_state()
+        scope = f"recording:{task['source_id']}"
+        token = state.claim(scope)
+        if token is None:
+            saved = await save_yandex_task(task, args, audio=("", None, 0, 0))
             await refund()
-        if working_dir.is_dir() and not any(working_dir.iterdir()):
-            working_dir.rmdir()
+        else:
+            try:
+                saved = await save_yandex_task(task, args)
+                if saved:
+                    await refund()
+                else:
+                    # Persist the destination before accessing a remote source.
+                    pending = await save_yandex_task(task, args, audio=("", None, 0, 0))
+                    if pending["status"] == "approved":
+                        saved = pending
+                        await refund()
+                    else:
+                        saved = await download_yandex_submission(task, args, refund)
+                        if pending["import_like_added"]:
+                            saved["import_like_added"] = True
+            finally:
+                state.release(scope, token)
     if saved:
-        progress.track_statuses[saved["id"]] = saved["status"]
-        if saved["import_like_added"]:
+        progress.track_statuses[saved["id"]] = saved.get("import_status", saved["status"])
+        if saved["import_like_added"] and not task.get("yandex_like_order"):
             task["liked_after"].append(saved["id"])
+
+
+async def process_yandex_import_with_reserve(task, args, refund):
+    from backend.review_yandex_import import search_replacement, soundcloud_retry_at, verify_stored
+
+    saved = await save_yandex_task(task, args)
+    inserted_like = bool(saved and saved["import_like_added"])
+    if not saved and not task["reserved"]:
+        return
+    if not saved:
+        saved = await save_yandex_task(task, args, audio=("", None, 0, 0))
+        inserted_like = saved["import_like_added"]
+    progress = task["progress"]
+    track_id = saved["id"]
+    if inserted_like and task["liked_after"] is not None and not task.get("yandex_like_order"):
+        task["liked_after"].append(track_id)
+    progress.track_statuses[track_id] = saved["status"]
+    if saved["status"] == "approved" or not task["reserved"]:
+        await refund()
+        return
+    state = catalog_state()
+    scope = f"recording:{task['source_id']}"
+    token = state.claim(scope)
+    if token is None:
+        await save_yandex_import_wait(track_id, "recording_busy", time() + 30)
+        progress.track_statuses[track_id] = "waiting_source"
+        await refund()
+        return
+    had_audio = False
+    downloaded = False
+    try:
+        current = await get_track_by_id(track_id)
+        if not current or current["status"] != "pending" or current["complaint_count"]:
+            if current:
+                progress.track_statuses[track_id] = current["status"]
+            return
+        duration_ms = task.get("duration_ms") or (task["original_duration"] or 0) * 1000
+        if not duration_ms:
+            return
+        candidate = dict(current, source_id=task["source_id"], cover_url=task.get("cover_url"),
+                         duration_ms=duration_ms)
+        had_audio = bool(current["file_path"] and Path(current["file_path"]).is_file())
+        wait = await get_yandex_import_wait(track_id)
+        review = await verify_stored(candidate, explain=True) if had_audio else "missing_audio"
+        if review == "eligible":
+            approval = await approve_reviewed_yandex_import(candidate, reward_for=task["user_id"])
+            if approval:
+                published_id, reward = approval
+                progress.track_statuses.pop(track_id, None)
+                progress.track_statuses[published_id] = "approved"
+                progress.points += reward
+                await save_yandex_import_wait(track_id, None)
+                return
+        options = {"apply": True, "uploads_dir": UPLOADS_DIR, "reward_for": task["user_id"]}
+
+        async def try_source(**source_options):
+            nonlocal downloaded
+            result = await search_replacement(candidate, **options, **source_options)
+            if isinstance(result, tuple):
+                status, reward = result
+                if status.startswith("approved_with_"):
+                    downloaded = True
+                    progress.points += reward
+                    progress.track_statuses[track_id] = "approved"
+                    await save_yandex_import_wait(track_id, None)
+                return status
+            return "deferred:download_error" if result == "replacement_error" else result
+
+        fk_issue = await try_source(fkcensor_only=True)
+        if downloaded:
+            return
+        now = time()
+        deadline = task.get("import_deadline", now + 900)
+        retry_at = soundcloud_retry_at(candidate, state)
+        if wait and wait["retry_at"] > now and wait["reason"].startswith("soundcloud:"):
+            retry_at = max(retry_at, wait["retry_at"])
+            sc_issue = wait["reason"].removeprefix("soundcloud:")
+        elif transient(review) and current["source"] == "soundcloud":
+            sc_issue = review
+        elif retry_at > now:
+            sc_issue = "cooldown"
+        else:
+            sc_issue = await try_source(allow_fkcensor=False, soundcloud_only=True)
+            if downloaded:
+                return
+            retry_at = soundcloud_retry_at(candidate, state)
+            if sc_issue == "deferred:http_403":
+                retry_at = max(retry_at, time() + 900)
+
+        sc_wait = transient(sc_issue)
+        if not transient(fk_issue) and (not sc_wait or retry_at >= deadline):
+            hitmo_issue = await try_source(allow_fkcensor=False, hitmo_only=True)
+            if downloaded:
+                return
+        else:
+            hitmo_issue = None
+        if sc_wait or transient(fk_issue) or transient(hitmo_issue):
+            now = time()
+            if sc_wait:
+                reason = f"soundcloud:{sc_issue}"
+                next_attempt = max(now + 1, retry_at) if retry_at > now else now + 30
+            else:
+                provider, issue = ("fkcensor", fk_issue) if transient(fk_issue) else ("hitmo", hitmo_issue)
+                reason = f"{provider}:{issue}"
+                pause = state.read(f"source-pause:{provider}")
+                next_attempt = max(now + 30, pause[1] if pause else 0)
+            log(f"[Импорт] #{track_id} wait={reason} retry_in={next_attempt - now:.1f}s "
+                f"fkcensor={fk_issue} soundcloud={sc_issue} hitmo={hitmo_issue or 'not_run'}")
+            await save_yandex_import_wait(track_id, reason, next_attempt)
+            progress.track_statuses[track_id] = "waiting_source"
+        else:
+            await save_yandex_import_wait(track_id, None)
+    finally:
+        state.release(scope, token)
+        if downloaded and not had_audio:
+            task["reserved"] = 0
+        else:
+            await refund()
+
+
+async def download_yandex_submission(task, args, refund):
+    from backend.review_yandex_import import remember_verified
+
+    progress = task["progress"]
+    working_dir = UPLOADS_DIR / "yandex-import" / uuid4().hex
+    duration_ms = task.get("duration_ms") or (task["original_duration"] or 0) * 1000
+    path, replacement_issue, url = await fkcensor.download_replacement(
+        task["source_id"], task["title"], duration_ms, working_dir / "fkcensor.mp3",
+    )
+    matches_duration = bool(path)
+    auto_approve = bool(path) and fkcensor.enabled()
+    if not path:
+        options = {}
+        match = None
+        if fkcensor.enabled() and duration_ms:
+            match = ArtistImportMatch(task["artist"], task["title"], duration_ms, confirmed_only=True)
+            options = {
+                "candidate_match": match,
+                "validate_match": True,
+                "keep_review_candidate": True,
+            }
+        path, error, url = await download_track_smart(
+            {"artist": task["artist"], "title": task["title"], "duration": task["original_duration"]},
+            uploads_dir=working_dir, prefer_uncensored=True, add_fallback_cover=False, hold_on_soundcloud=True, **options,
+        )
+        matches_duration = bool(options)
+        if path and not error and match and match.confirmed:
+            auto_approve = True
+        if error and replacement_issue:
+            log(f"Импорт Яндекса {task['source_id']}: FkCensorData {replacement_issue} · {error}")
+    else:
+        error = None
+    bitrate = duration = 0
+    if path:
+        bitrate, duration = await asyncio.to_thread(get_audio_info, Path(path))
+        if not duration or (not matches_duration and task["original_duration"]
+                            and not duration_ok(duration, task["original_duration"])):
+            Path(path).unlink(missing_ok=True)
+            path = url = None
+            bitrate = duration = 0
+        else:
+            await asyncio.to_thread(fix_audio_tags, path, task["artist"], task["title"])
+            cover_url = task.get("cover_url")
+            cover = await asyncio.to_thread(fetch_cover, cover_url) if cover_url else None
+            await asyncio.to_thread(apply_import_cover, path, cover)
+    saved = await save_yandex_task(
+        task, args, audio=(path or "", url, bitrate, duration), auto_approve=bool(path and auto_approve),
+    )
+    if saved["status"] == "pending":
+        issue = error if transient(error) else replacement_issue if transient(replacement_issue) else None
+        if issue and not path:
+            pause = catalog_state().read("source-pause:soundcloud")
+            await save_yandex_import_wait(saved["id"], issue, pause[1] if pause else time() + 30)
+        else:
+            await save_yandex_import_wait(saved["id"], None)
+    if saved["new_audio"]:
+        task["reserved"] = 0
+        progress.points += saved.get("reward", 0)
+        if saved["status"] == "approved":
+            track = await get_track_by_id(saved["id"], approved_only=True)
+            if track and track["file_path"] == path:
+                remember_verified(dict(track, source_id=task["source_id"], duration_ms=duration_ms))
+    else:
+        if path:
+            Path(path).unlink(missing_ok=True)
+        await refund()
+    if working_dir.is_dir() and not any(working_dir.iterdir()):
+        working_dir.rmdir()
+    return saved
 
 
 async def process_task(task_data):
@@ -655,10 +902,10 @@ async def send_sync_notice(telegram_id: int, message: str) -> None:
         log(f"[Автосинхронизация] Чат недоступен: {type(exc).__name__}")
 
 
-async def download_worker():
+async def download_worker(queue=download_queue):
     log("Воркер скачивания запущен...")
     while True:
-        task_data = await download_queue.get()
+        task_data = await queue.get()
         if "sync_job" in task_data:
             result = task_data["result"]
             try:
@@ -670,7 +917,7 @@ async def download_worker():
                 if not result.done():
                     result.set_result(None)
             finally:
-                download_queue.task_done()
+                queue.task_done()
             continue
         try:
             await asyncio.wait_for(process_task(task_data), timeout=600)
@@ -681,11 +928,10 @@ async def download_worker():
             except Exception as exc:
                 log(f"[Воркер] Ошибка возврата лимита: {exc}")
         finally:
-            download_queue.task_done()
+            queue.task_done()
         progress = task_data['progress']
         progress.processed += 1
         progress.changed.set()
-        await asyncio.sleep(1)
 # ============================================================
 
 def import_destination_menu(total_tracks: int, available_tracks: int = 0) -> tuple[str, InlineKeyboardMarkup]:
@@ -1124,12 +1370,14 @@ async def execute_import(
         playlist_reserved = {id(track) for track in tracks}
         cached = {id(track) for track in data["cached_tracks"]}
         tracks = [track for track in data["liked_tracks"] if id(track) in playlist_reserved or id(track) in cached]
-    progress = ImportProgress(*data["menu"], destination, len(tracks))
+    progress = ImportProgress(*data["menu"], destination, len(tracks), yandex=source_type == "yandex")
     reporter = asyncio.create_task(progress.report())
     import_status_tasks.add(reporter)
     reporter.add_done_callback(import_status_tasks.discard)
     # В Move сначала идут перемещённые лайки. Далее воркер дописывает только новые лайки этой партии.
     liked_after = list(moved_likes) if reserved is not None else None
+    yandex_like_order = YandexLikeOrder(moved_likes) if liked_after is not None and source_type == "yandex" else None
+    import_deadline = time() + 900
     
     for idx, track in enumerate(tracks):
         task = {
@@ -1139,19 +1387,23 @@ async def execute_import(
             'pending_playlist_id': playlist_id,
             'pending_position': idx,
             'liked_after': liked_after,
+            'yandex_like_order': yandex_like_order,
+            'import_deadline': import_deadline,
             'reserved': int(id(track) in reserved if reserved is not None
                             else playlist_reserved is None or id(track) in playlist_reserved),
             'quota_date': quota_date,
             'skip_soundcloud': track.get('skip_soundcloud', False),
             'reuse_cached': playlist_id is not None or bool(track.get("cached_track_id")),
             'source_id': track.get("source_id"),
+            'duration_ms': track["recording"][2] if track.get("source_id") else None,
             'cover_url': track["recording"][4] if track.get("source_id") else None,
         }
         
         if is_single and source_type == "soundcloud" and direct_url:
             task['direct_url'] = direct_url
             
-        await download_queue.put(task)
+        queue = ordered_import_queue if task["liked_after"] is not None and not task["source_id"] else download_queue
+        await queue.put(task)
         
 @dp.message(Command("search"))
 async def cmd_search(message: Message, command: CommandObject) -> None:
@@ -2059,13 +2311,15 @@ async def main() -> None:
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="🎵 Открыть плеер", web_app=WebAppInfo(url=WEBAPP_STUB_URL)))
     await register_bot_commands()
-    asyncio.create_task(download_worker())
+    import_workers = [asyncio.create_task(download_worker()) for _ in range(WORKERS)]
+    import_workers.append(asyncio.create_task(download_worker(ordered_import_queue)))
     asyncio.create_task(offline_worker(bot))
     asyncio.create_task(offline_purge_worker(bot))
     asyncio.create_task(premium_lifecycle_worker())
     sync_worker = asyncio.create_task(playlist_sync_worker(request_sync_download, send_sync_notice))
-    artist_worker = asyncio.create_task(artist_import_worker(send_album_result))
-    workers = [sync_worker, artist_worker]
+    artist_workers = [asyncio.create_task(artist_import_worker(send_album_result if index == 0 else None))
+                      for index in range(WORKERS)]
+    workers = [sync_worker, *artist_workers, *import_workers]
     if ADMIN_ID > 0:
         workers.append(asyncio.create_task(nightly_cache_worker()))
         workers.append(asyncio.create_task(admin_report.worker(bot, ADMIN_ID)))
