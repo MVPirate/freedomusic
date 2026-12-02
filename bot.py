@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import sys
 import subprocess
 import unicodedata
@@ -20,9 +21,11 @@ from zoneinfo import ZoneInfo
 
 from backend.display_title import display_title
 from backend import album_import, fkcensor
-from backend.import_runtime import WORKERS, catalog_state, transient
+from backend.import_runtime import (
+    WORKERS, catalog_state, get_hitmo_metrics, import_retry_delay, soundcloud_rate_limited, transient,
+)
 from backend.artist_catalog import apply_import_cover, fetch_cover
-from backend.artist_catalog_store import ArtistImportMatch, metadata_key
+from backend.artist_catalog_store import ArtistImportMatch, base_version_title, metadata_key
 from backend.offline import offline_purge_worker, offline_worker
 from backend.playlist_sync import job_active, playlist_sync_worker
 from aiogram import Bot, Dispatcher, F
@@ -64,6 +67,8 @@ from backend.database import (
     add_import_like, get_cached_import_keys, normalize_artist, norm_key,
     approve_reviewed_yandex_import, find_yandex_track, get_yandex_import_wait, reuse_import_track, save_yandex_import,
     save_yandex_import_wait, save_yandex_metadata, yandex_import_statuses,
+    claim_yandex_import_retries, start_yandex_import_retry, finish_yandex_import_retry,
+    is_premium_active, save_yandex_version_fallback,
 )
 from backend.playlist_media import TRAILER_MAX_BYTES, upload_playlist_trailer
 from backend.parser import (
@@ -72,9 +77,9 @@ from backend.parser import (
 from backend.downloader import (
     download_track_from_youtube, fix_audio_tags, FFMPEG_PATH, find_soundcloud_link,
     download_from_soundcloud_url, download_from_youtube_url, ensure_track_has_cover,
-    download_track_from_direct_url, download_track_smart, extract_telegram_thumbnail
+    download_track_from_direct_url, download_track_smart, download_hitmo_for_import, extract_telegram_thumbnail
 )
-from backend.hitmo_parser import download_from_hitmo, duration_ok, parse_artist_page_hitmo
+from backend.hitmo_parser import download_from_hitmo, duration_ok, hitmo_breaker, parse_artist_page_hitmo
 
 try:
     from mutagen.mp3 import MP3
@@ -398,6 +403,7 @@ class ImportProgress:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     track_statuses: dict[int, str] = field(default_factory=dict)
     yandex: bool = False
+    version_warnings: list[str] = field(default_factory=list)
 
     async def edit(self, text: str, *, final: bool = False) -> None:
         for attempt in range(2 if final else 1):
@@ -427,14 +433,27 @@ class ImportProgress:
         if self.processed == self.total:
             await asyncio.sleep(max(0, self.next_edit_at - monotonic()))
             if self.yandex and self.track_statuses:
-                self.track_statuses.update(await yandex_import_statuses(self.track_statuses))
+                self.track_statuses.update(await yandex_import_statuses(self.track_statuses, include_wait_reasons=True))
             added = sum(status == "approved" for status in self.track_statuses.values())
             moderation = sum(status == "pending" for status in self.track_statuses.values())
-            waiting = sum(status == "waiting_source" for status in self.track_statuses.values())
+            waiting = [status for status in self.track_statuses.values()
+                       if status == "waiting_source" or status.startswith("waiting_source:")]
+            rate_limited = sum("rate_limited" in status or ("soundcloud" in status and "http_429" in status)
+                               for status in waiting)
+            hitmo_missing = sum(status.endswith((":hitmo_not_found", ":negative_cache_hit")) for status in waiting)
+            wait_detail = ""
+            if rate_limited:
+                wait_detail += f" Лимит SoundCloud: {rate_limited}."
+            if hitmo_missing:
+                wait_detail += f" Не найдены на Hitmo: {hitmo_missing}."
+            warnings = "\n".join(self.version_warnings[:3])
+            if len(self.version_warnings) > 3:
+                warnings += f"\nДругих замен: {len(self.version_warnings) - 3}"
             await self.edit(
                 f"✅ Импорт завершен! Добавлено в {esc(self.destination)}: {added}. "
-                f"На модерации: {moderation}. Ждут источник: {waiting}.\n"
-                f"Вы получили {self.points} поинтов за добавление новых треков",
+                f"На модерации: {moderation}. Ждут источник: {len(waiting)}.{wait_detail}\n"
+                f"Вы получили {self.points} поинтов за добавление новых треков"
+                + (f"\n\n{warnings}" if warnings else ""),
                 final=True,
             )
         elif monotonic() >= self.next_edit_at:
@@ -492,14 +511,94 @@ async def save_yandex_task(task, args, **options):
     return await save_yandex_import(*args, **options)
 
 
+def yandex_version_fallback_enabled():
+    return os.getenv("YANDEX_IMPORT_VERSION_FALLBACK", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+async def may_use_yandex_version_fallback(user_id):
+    if not yandex_version_fallback_enabled():
+        return False
+    user = await get_user_by_internal_id(user_id)
+    return bool(user and is_premium_active(user))
+
+
+def exact_version_search_finished(*issues):
+    return not any(transient((issue or "").replace("negative_cache_hit", "").replace("hitmo_not_found", ""))
+                   for issue in issues)
+
+
+async def try_yandex_version_fallback(task, pending_id, refund, *, hitmo_url=None):
+    title = task.get("fallback_title")
+    duration_ms = task.get("duration_ms") or (task["original_duration"] or 0) * 1000
+    if not title or not duration_ms:
+        return None
+    directory = UPLOADS_DIR / "yandex-import" / uuid4().hex
+    keep = False
+    try:
+        match = ArtistImportMatch(task["artist"], title, duration_ms, confirmed_only=True,
+                                  use_provider_duration=True, preferred_hitmo_url=hitmo_url or "",
+                                  accept_original_vocal=bool(hitmo_url), playlist_metadata=True)
+        seconds = round(duration_ms / 1000)
+        if hitmo_url:
+            path, error, url = await download_hitmo_for_import(
+                task["artist"], title, directory, seconds, prefer_uncensored=True,
+                candidate_match=match, embed_provider_cover=False,
+            )
+        else:
+            path, error, url = await download_track_smart(
+                {"artist": task["artist"], "title": title, "duration": seconds},
+                uploads_dir=directory, prefer_uncensored=True, candidate_match=match,
+                add_fallback_cover=False, hold_on_soundcloud=True, soundcloud_only=True,
+            )
+        if not path or error or not url or not match.confirmed:
+            if hitmo_url and transient(error):
+                task["hitmo_fallback_issue"] = error
+            return None
+        bitrate, duration = await asyncio.to_thread(get_audio_info, Path(path))
+        if duration < 60:
+            return None
+        await asyncio.to_thread(fix_audio_tags, path, task["artist"], title)
+        result = await save_yandex_version_fallback(pending_id, task["user_id"], title, path, url, bitrate, duration)
+        if result is None:
+            return None
+        track_id, reward, keep = result
+        if keep:
+            task["reserved"] = 0
+        else:
+            await refund()
+        progress = task["progress"]
+        progress.points += reward
+        progress.track_statuses.pop(pending_id, None)
+        progress.track_statuses[track_id] = "approved"
+        progress.version_warnings.append(
+            f"⚠️ Версия «{esc(task['title'][:100])}» не найдена. Добавлена версия «{esc(title[:100])}» (Original)."
+        )
+        if order := task.get("yandex_like_order"):
+            async with order.lock:
+                position = task["pending_position"]
+                if order.inserted.get(position) == pending_id:
+                    order.inserted[position] = track_id
+        return {"id": track_id, "status": "approved", "import_like_added": False}
+    finally:
+        if not keep:
+            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+
+
 async def process_yandex_import(task, refund):
     from backend.review_yandex_import import search_once, verify_stored
 
     progress = task["progress"]
     user_id = task["user_id"]
-    destination = "liked" if task["liked_after"] is not None else task["pending_playlist_id"]
+    task["fallback_title"] = None
+    task.pop("hitmo_fallback_issue", None)
+    allow_version_fallback = bool(task.get("allow_version_fallback") and task["reserved"]
+                                  and await may_use_yandex_version_fallback(user_id))
+    task["allow_version_fallback"] = allow_version_fallback
+    if allow_version_fallback:
+        task["fallback_title"] = base_version_title(task["title"])
+    destination = "liked" if task.get("liked_after") is not None else task.get("pending_playlist_id")
     args = (task["source_id"], user_id, task["artist"], task["title"], task["original_duration"],
-            destination, task["pending_position"], task["liked_after"])
+            destination, task.get("pending_position", 0), task.get("liked_after"))
     if os.getenv("YANDEX_IMPORT_HITMO_RESERVE", "").strip().lower() in {"1", "true", "yes", "on"}:
         return await process_yandex_import_with_reserve(task, args, refund)
     saved = await save_yandex_task(task, args)
@@ -507,7 +606,8 @@ async def process_yandex_import(task, refund):
         if (saved["status"] == "pending" and saved.get("source_url")
                 and not saved.get("complaint_count") and task["reserved"]):
             candidate = dict(saved, source_id=task["source_id"], cover_url=task.get("cover_url"),
-                             duration_ms=task.get("duration_ms") or (task["original_duration"] or 0) * 1000)
+                             duration_ms=task.get("duration_ms") or (task["original_duration"] or 0) * 1000,
+                             allow_version_fallback=allow_version_fallback)
             review = await verify_stored(candidate, explain=True)
             if review == "eligible":
                 published = await approve_reviewed_yandex_import(candidate, reward_for=user_id)
@@ -524,15 +624,22 @@ async def process_yandex_import(task, refund):
                 if replacement and replacement.startswith("approved_with_"):
                     saved["status"] = "approved"
                     await save_yandex_import_wait(saved["id"], None)
-                elif transient(replacement):
-                    await save_yandex_import_wait(saved["id"], replacement, time() + 30)
+                elif replacement != "replacement_error" and exact_version_search_finished(replacement) and (
+                    fallback := await try_yandex_version_fallback(task, saved["id"], refund,
+                                                                hitmo_url=candidate.get("hitmo_base_url"))
+                ):
+                    saved = fallback
+                elif transient(replacement) or import_retry_delay(replacement) or task.get("hitmo_fallback_issue"):
+                    replacement = task.pop("hitmo_fallback_issue", replacement)
+                    await save_yandex_import_wait(saved["id"], replacement, time() + (import_retry_delay(replacement) or 30))
                 elif replacement != "replacement_error":
                     await save_yandex_import_wait(saved["id"], None)
             elif transient(review):
                 from backend.review_yandex_import import soundcloud_retry_at
 
                 await save_yandex_import_wait(saved["id"], review,
-                                             max(time() + 1, soundcloud_retry_at(candidate, catalog_state())))
+                                             max(time() + (import_retry_delay(review) or 1),
+                                                 soundcloud_retry_at(candidate, catalog_state())))
         await refund()
     elif task["reserved"]:
         state = catalog_state()
@@ -553,7 +660,7 @@ async def process_yandex_import(task, refund):
                         saved = pending
                         await refund()
                     else:
-                        saved = await download_yandex_submission(task, args, refund)
+                        saved = await download_yandex_submission(task, args, refund, pending["id"])
                         if pending["import_like_added"]:
                             saved["import_like_added"] = True
             finally:
@@ -602,7 +709,7 @@ async def process_yandex_import_with_reserve(task, args, refund):
         if not duration_ms:
             return
         candidate = dict(current, source_id=task["source_id"], cover_url=task.get("cover_url"),
-                         duration_ms=duration_ms)
+                         duration_ms=duration_ms, allow_version_fallback=task.get("allow_version_fallback", False))
         had_audio = bool(current["file_path"] and Path(current["file_path"]).is_file())
         wait = await get_yandex_import_wait(track_id)
         review = await verify_stored(candidate, explain=True) if had_audio else "missing_audio"
@@ -642,7 +749,8 @@ async def process_yandex_import_with_reserve(task, args, refund):
         elif transient(review) and current["source"] == "soundcloud":
             sc_issue = review
         elif retry_at > now:
-            sc_issue = "cooldown"
+            pause = state.read("source-pause:soundcloud")
+            sc_issue = "rate_limited" if pause and soundcloud_rate_limited(pause[0]) else "cooldown"
         else:
             sc_issue = await try_source(allow_fkcensor=False, soundcloud_only=True)
             if downloaded:
@@ -652,15 +760,29 @@ async def process_yandex_import_with_reserve(task, args, refund):
                 retry_at = max(retry_at, time() + 900)
 
         sc_wait = transient(sc_issue)
-        if not transient(fk_issue) and (not sc_wait or retry_at >= deadline):
+        check_hitmo_during_limit = bool(task.get("fallback_title") and soundcloud_rate_limited(sc_issue))
+        if not transient(fk_issue) and (not sc_wait or retry_at >= deadline or check_hitmo_during_limit):
             hitmo_issue = await try_source(allow_fkcensor=False, hitmo_only=True)
             if downloaded:
                 return
         else:
             hitmo_issue = None
-        if sc_wait or transient(fk_issue) or transient(hitmo_issue):
+        hitmo_base_url = candidate.get("hitmo_base_url")
+        if hitmo_base_url or exact_version_search_finished(fk_issue, sc_issue, hitmo_issue):
+            if await try_yandex_version_fallback(task, track_id, refund, hitmo_url=hitmo_base_url):
+                downloaded = True
+                return
+            hitmo_issue = task.pop("hitmo_fallback_issue", hitmo_issue)
+        hitmo_delay = import_retry_delay(hitmo_issue)
+        if sc_wait or transient(fk_issue) or transient(hitmo_issue) or hitmo_delay:
             now = time()
-            if sc_wait:
+            if soundcloud_rate_limited(sc_issue):
+                reason = "soundcloud:rate_limited"
+                next_attempt = max(now + import_retry_delay(reason), retry_at)
+            elif hitmo_delay:
+                reason = f"hitmo:{hitmo_issue}"
+                next_attempt = now + hitmo_delay
+            elif sc_wait:
                 reason = f"soundcloud:{sc_issue}"
                 next_attempt = max(now + 1, retry_at) if retry_at > now else now + 30
             else:
@@ -682,7 +804,7 @@ async def process_yandex_import_with_reserve(task, args, refund):
             await refund()
 
 
-async def download_yandex_submission(task, args, refund):
+async def download_yandex_submission(task, args, refund, pending_id):
     from backend.review_yandex_import import remember_verified
 
     progress = task["progress"]
@@ -696,8 +818,10 @@ async def download_yandex_submission(task, args, refund):
     if not path:
         options = {}
         match = None
-        if fkcensor.enabled() and duration_ms:
-            match = ArtistImportMatch(task["artist"], task["title"], duration_ms, confirmed_only=True)
+        if (fkcensor.enabled() or task.get("allow_version_fallback")) and duration_ms:
+            match = ArtistImportMatch(task["artist"], task["title"], duration_ms, confirmed_only=True,
+                                      allow_version_fallback=task.get("allow_version_fallback", False),
+                                      playlist_metadata=True)
             options = {
                 "candidate_match": match,
                 "validate_match": True,
@@ -714,6 +838,18 @@ async def download_yandex_submission(task, args, refund):
             log(f"Импорт Яндекса {task['source_id']}: FkCensorData {replacement_issue} · {error}")
     else:
         error = None
+    hitmo_base_url = url if error == "base_version_available" and not path else None
+    if hitmo_base_url:
+        url = None
+    if (not path or error) and (hitmo_base_url or exact_version_search_finished(error, replacement_issue)):
+        fallback = await try_yandex_version_fallback(task, pending_id, refund, hitmo_url=hitmo_base_url)
+        if fallback:
+            if path:
+                Path(path).unlink(missing_ok=True)
+            if working_dir.is_dir() and not any(working_dir.iterdir()):
+                working_dir.rmdir()
+            return fallback
+        error = task.pop("hitmo_fallback_issue", error)
     bitrate = duration = 0
     if path:
         bitrate, duration = await asyncio.to_thread(get_audio_info, Path(path))
@@ -731,10 +867,15 @@ async def download_yandex_submission(task, args, refund):
         task, args, audio=(path or "", url, bitrate, duration), auto_approve=bool(path and auto_approve),
     )
     if saved["status"] == "pending":
-        issue = error if transient(error) else replacement_issue if transient(replacement_issue) else None
+        issue = error if transient(error) or import_retry_delay(error) else (
+            replacement_issue if transient(replacement_issue) else None
+        )
         if issue and not path:
             pause = catalog_state().read("source-pause:soundcloud")
-            await save_yandex_import_wait(saved["id"], issue, pause[1] if pause else time() + 30)
+            delay = import_retry_delay(issue)
+            retry_at = time() + delay if delay else pause[1] if pause else time() + 30
+            await save_yandex_import_wait(saved["id"], issue, retry_at)
+            saved["import_status"] = "waiting_source"
         else:
             await save_yandex_import_wait(saved["id"], None)
     if saved["new_audio"]:
@@ -844,6 +985,8 @@ async def process_task(task_data):
         raise
     except Exception as e:
         log(f"[process_task] Ошибка: {e}")
+        if task_data.get("sweeper_retry"):
+            task_data["sweeper_retry_interrupted"] = True
         await refund_reserved()
 
 async def request_sync_download(job: dict, item: dict) -> None:
@@ -902,6 +1045,72 @@ async def send_sync_notice(telegram_id: int, message: str) -> None:
         log(f"[Автосинхронизация] Чат недоступен: {type(exc).__name__}")
 
 
+async def yandex_import_sweeper():
+    log("Sweeper запущен")
+    while True:
+        try:
+            rows = await claim_yandex_import_retries(time(), breaker_blocked=hitmo_breaker.blocks_retry())
+            for row in rows:
+                track_id, reason = row["track_id"], row["reason"]
+                if row["attempts"] >= 5:
+                    log(f"Sweeper: трек {track_id} failed после 5 повторов (причина: {reason})")
+                    continue
+                download_queue.put_nowait({
+                    "sweeper_retry": row,
+                    "user_id": row["user_id"],
+                    "artist": row["artist"],
+                    "title": row["title"],
+                    "original_duration": row["original_duration"] or 0,
+                    "duration_ms": row["duration_ms"],
+                    "cover_url": row["cover_url"],
+                    "source_id": row["source_id"],
+                    "import_source": "yandex",
+                    "allow_version_fallback": await may_use_yandex_version_fallback(row["user_id"]),
+                    # The original destinations are already stored in SQLite.
+                    "pending_playlist_id": None,
+                    "pending_position": 0,
+                    "liked_after": None,
+                    "progress": ImportProgress(0, 0, "", 1, yandex=True),
+                    "reserved": 0,
+                    "quota_date": None,
+                })
+                log(f"Sweeper вернул трек {track_id} в очередь (причина: {reason})")
+        except Exception as exc:
+            log(f"Sweeper: {type(exc).__name__}: {exc}")
+        await asyncio.sleep(60)
+
+
+async def process_swept_yandex_import(task):
+    retry = task["sweeper_retry"]
+    track_id, token = retry["track_id"], retry["token"]
+    retry_at = None
+    try:
+        if "circuit_breaker" in retry["reason"] and hitmo_breaker.blocks_retry():
+            retry_at = time() + 60
+            return
+        task["reserved"], task["quota_date"] = await reserve_downloads(task["user_id"])
+        if not task["reserved"]:
+            retry_at = time() + 3600
+            return
+        if not await start_yandex_import_retry(track_id, token, time()):
+            await refund_downloads(task["user_id"], task["reserved"], task["quota_date"])
+            task["reserved"] = 0
+            retry_at = time() + 60
+            return
+        await process_task(task)
+        if task.get("sweeper_retry_interrupted"):
+            retry_at = time() + 120
+    except BaseException:
+        retry_at = time() + 120
+        if task["reserved"]:
+            await refund_downloads(task["user_id"], task["reserved"], task["quota_date"])
+            task["reserved"] = 0
+        raise
+    finally:
+        if await finish_yandex_import_retry(track_id, token, retry_at=retry_at):
+            log(f"Sweeper: трек {track_id} failed после 5 повторов (причина: {retry['reason']})")
+
+
 async def download_worker(queue=download_queue):
     log("Воркер скачивания запущен...")
     while True:
@@ -920,7 +1129,8 @@ async def download_worker(queue=download_queue):
                 queue.task_done()
             continue
         try:
-            await asyncio.wait_for(process_task(task_data), timeout=600)
+            processor = process_swept_yandex_import if "sweeper_retry" in task_data else process_task
+            await asyncio.wait_for(processor(task_data), timeout=600)
         except Exception as e:
             log(f"[Воркер] {task_data['title']}: {type(e).__name__}: {e!r}")
             try:
@@ -1364,6 +1574,7 @@ async def execute_import(
             reserved = {id(track) for track in downloadable[:granted]}
     is_single = data["is_single"]
     source_type = data["source_type"]
+    allow_version_fallback = source_type == "yandex" and await may_use_yandex_version_fallback(user_id)
     direct_url = data.get("direct_url")
     playlist_reserved = None
     if reserved is None and data.get("cached_tracks"):
@@ -1395,6 +1606,7 @@ async def execute_import(
             'skip_soundcloud': track.get('skip_soundcloud', False),
             'reuse_cached': playlist_id is not None or bool(track.get("cached_track_id")),
             'source_id': track.get("source_id"),
+            'allow_version_fallback': allow_version_fallback,
             'duration_ms': track["recording"][2] if track.get("source_id") else None,
             'cover_url': track["recording"][4] if track.get("source_id") else None,
         }
@@ -1415,6 +1627,13 @@ async def cmd_search(message: Message, command: CommandObject) -> None:
     keyboard = [[InlineKeyboardButton(text=f"{t['artist']} - {display_title(t['title'])}"[:40], callback_data=f"dl_{t['id']}")] for t in tracks]
     await message.answer(f"Найдено {len(tracks)} трек(ов):", reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
 
+def track_audio_caption(track):
+    caption = f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}"
+    if note := track.get("version_note"):
+        caption += f"\n⚠️ Версия: {esc(note)}"
+    return caption
+
+
 @dp.callback_query(F.data.startswith("dl_"))
 async def process_download(callback: CallbackQuery):
     track_id = int(callback.data.split("_")[1])
@@ -1426,7 +1645,7 @@ async def process_download(callback: CallbackQuery):
     if not track or not track["file_path"] or not Path(track["file_path"]).exists(): return await callback.answer("Трек не найден.", show_alert=True)
     await callback.answer("Отправляю файл...")
     try:
-        await callback.message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}", title=display_title(track['title']), performer=track['artist'])
+        await callback.message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=track_audio_caption(track), title=display_title(track['title']), performer=track['artist'])
         if not limit_info["is_premium"]:
             await increment_download_count(int(user["id"]), 1)
         await increment_track_download(track_id)
@@ -1444,7 +1663,7 @@ async def cmd_get_track(message: Message) -> None:
         if not limit_info["allowed"]: return await message.answer("⛔ Лимит исчерпан")
         track = await get_track_by_id(track_id)
         if not track or not track["file_path"] or not Path(track["file_path"]).exists(): return await message.answer("❌ Трек или файл не найден.")
-        await message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=f"🎵 {esc(track['artist'])} — {esc(display_title(track['title']))}", title=display_title(track['title']), performer=track['artist'])
+        await message.answer_audio(audio=FSInputFile(Path(track["file_path"])), caption=track_audio_caption(track), title=display_title(track['title']), performer=track['artist'])
         if not limit_info["is_premium"]:
             await increment_download_count(int(user["id"]), 1)
         await increment_track_download(track_id)
@@ -1452,6 +1671,20 @@ async def cmd_get_track(message: Message) -> None:
             await add_points(track['uploaded_by'], 1, f"track_download_{track_id}")
     except Exception as e:
         log(f"Ошибка /get_track: {e}")
+
+@dp.message(Command("source_status"))
+async def cmd_source_status(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    status = hitmo_breaker.get_status()
+    totals = get_hitmo_metrics()
+    await message.answer(
+        f"{status['source']} · {status['state']}\n"
+        f"Счётчик сетевых сбоев: {status['failure_count']}\n"
+        f"Пропуски по breaker: {totals.get('hitmo_circuit_breaker_blocks', 0)}\n"
+        f"Попадания в негативный кэш: {totals.get('cache_hits', 0)}"
+    )
+
 
 @dp.message(Command("admin"))
 async def cmd_admin_panel(message: Message) -> None:
@@ -2291,6 +2524,7 @@ async def register_bot_commands() -> None:
     if ADMIN_ID > 0:
         admin_commands = [
             BotCommand(command="admin", description="Админ-панель"),
+            BotCommand(command="source_status", description="Состояние музыкальных источников"),
             BotCommand(command="moderate", description="Модерация треков"),
             BotCommand(command="import_artist_yandex", description="Импорт артиста из Яндекс Музыки"),
             BotCommand(command="deletetrack", description="Удалить трек · <id трека>"),
@@ -2313,6 +2547,7 @@ async def main() -> None:
     await register_bot_commands()
     import_workers = [asyncio.create_task(download_worker()) for _ in range(WORKERS)]
     import_workers.append(asyncio.create_task(download_worker(ordered_import_queue)))
+    import_workers.append(asyncio.create_task(yandex_import_sweeper()))
     asyncio.create_task(offline_worker(bot))
     asyncio.create_task(offline_purge_worker(bot))
     asyncio.create_task(premium_lifecycle_worker())

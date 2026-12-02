@@ -12,13 +12,20 @@ from mutagen.mp3 import MP3, error as MP3Error
 
 from backend import artist_import as imports, database as db
 from backend.artist_catalog_store import (
-    AUTO_REVIEW_TOLERANCE_MS, ArtistImportMatch, artist_credit_keys, metadata_key, recording_title_key,
+    AUTO_REVIEW_TOLERANCE_MS, ArtistImportMatch, artist_credit_keys, recording_title_key,
     requires_exact_metadata,
 )
 
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 MAX_ARCHIVE_FILES = 160
 MAX_ARCHIVE_AUDIO_BYTES = 160 * 1024 * 1024
+
+
+def ready_to_publish(row: dict) -> bool:
+    expected = row["catalog_duration_ms"]
+    actual = row["audio_duration_ms"]
+    return bool(row["state"] == "found" and row["audio_source"] == "Telegram" and expected and actual
+                and abs(actual - expected) <= AUTO_REVIEW_TOLERANCE_MS)
 
 
 async def flagged_albums(batch_id: int) -> list[dict]:
@@ -93,7 +100,18 @@ def uploaded_files(upload: Path, name: str) -> list[tuple[str, Path]]:
         raise ValueError("Не удалось прочитать ZIP. Пришлите обычный архив без пароля или отдельные MP3.") from exc
 
 
-def matches_track(row: dict, title: str, artist: str, album_tag: str, album_title: str) -> bool:
+def matches_album_tag(album_tag: str, album_title: str) -> bool:
+    if not album_tag:
+        return False
+    tag = recording_title_key(album_tag)
+    expected = recording_title_key(album_title)
+    if tag == expected:
+        return True
+    # Yandex can include a version suffix in the catalog only, e.g. "(Live)".
+    return requires_exact_metadata(album_title) and tag == expected.rsplit(" (", 1)[0]
+
+
+def matches_track(row: dict, title: str, artist: str, from_album: bool) -> bool:
     for name, credit in ((row["catalog_title"], row["catalog_artist"]), (row["title"], row["artist"])):
         if not name or not credit:
             continue
@@ -106,8 +124,7 @@ def matches_track(row: dict, title: str, artist: str, album_tag: str, album_titl
             if ArtistImportMatch(credit, plain_version, row["catalog_duration_ms"]).matches(title, artist or credit):
                 return True
             # The album tag identifies editions whose title tags omit the version.
-            if (album_tag and metadata_key(album_tag) == metadata_key(album_title)
-                    and ArtistImportMatch(credit, base, row["catalog_duration_ms"]).matches(title, artist or credit)):
+            if from_album and ArtistImportMatch(credit, base, row["catalog_duration_ms"]).matches(title, artist or credit):
                 return True
     return False
 
@@ -122,13 +139,14 @@ def identify_file(path: Path, name: str, album: dict, tracks: list[dict]) -> tup
     title = str(tags.get("TIT2", "")).strip()
     artist = str(tags.get("TPE1", "")).strip()
     album_tag = str(tags.get("TALB", "")).strip()
+    from_album = matches_album_tag(album_tag, album["title"])
     if not title:
         title = Path(name).stem
-    matches = [row for row in tracks if matches_track(row, title, artist, album_tag, album["title"])]
+    matches = [row for row in tracks if matches_track(row, title, artist, from_album)]
     if not matches and not tags.get("TIT2"):
         unnumbered = re.sub(r"^\d{1,3}\s*[.\-_)]+\s*", "", title)
         if unnumbered != title:
-            matches = [row for row in tracks if matches_track(row, unnumbered, artist, album_tag, album["title"])]
+            matches = [row for row in tracks if matches_track(row, unnumbered, artist, from_album)]
     if artist:
         matches = [row for row in matches if artist_credit_keys(artist) in
                    (artist_credit_keys(row["catalog_artist"]), artist_credit_keys(row["artist"]))]

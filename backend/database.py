@@ -203,6 +203,25 @@ async def init_mini_app_schema() -> None:
                 retry_at REAL NOT NULL
             )
         """)
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_yandex_import_wait_due ON yandex_import_wait(retry_at)")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS yandex_import_retries (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                token TEXT,
+                lease_until REAL,
+                reason TEXT
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS negative_cache (
+                artist_norm TEXT NOT NULL,
+                title_norm TEXT NOT NULL,
+                source TEXT NOT NULL,
+                checked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (artist_norm, title_norm, source)
+            )
+        """)
         await conn.executescript(ARTIST_IMPORT_SCHEMA)
         await conn.executescript(MODERATION_SCHEMA)
         await conn.execute("BEGIN IMMEDIATE")
@@ -424,6 +443,7 @@ async def init_db() -> None:
             if "pending_position" not in cols: await conn.execute("ALTER TABLE tracks ADD COLUMN pending_position INTEGER DEFAULT 0")
             if "source_url" not in cols: await conn.execute("ALTER TABLE tracks ADD COLUMN source_url TEXT DEFAULT NULL")
             if "file_id" not in cols: await conn.execute("ALTER TABLE tracks ADD COLUMN file_id TEXT DEFAULT NULL")
+            if "version_note" not in cols: await conn.execute("ALTER TABLE tracks ADD COLUMN version_note TEXT")
             # --- НОВЫЕ КОЛОНКИ ДЛЯ БЫСТРОГО ПОИСКА ДУБЛИКАТОВ ---
             if "artist_norm" not in cols: await conn.execute("ALTER TABLE tracks ADD COLUMN artist_norm TEXT DEFAULT NULL")
             if "title_norm" not in cols: await conn.execute("ALTER TABLE tracks ADD COLUMN title_norm TEXT DEFAULT NULL")
@@ -857,6 +877,83 @@ async def save_yandex_import(source_id, user_id, artist, title, original_duratio
                     reward=reward)
 
 
+async def save_yandex_version_fallback(track_id, user_id, title, path, url, bitrate, duration):
+    digest = await asyncio.to_thread(_compute_file_hash, path, title, "", user_id)
+    async with get_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        async with conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)) as cursor:
+            account = await cursor.fetchone()
+        if not account or not is_premium_active(dict(account)):
+            return None
+        async with conn.execute("""
+            SELECT t.artist, t.artist_norm, s.source_id
+            FROM tracks t JOIN yandex_import_submissions s ON s.track_id = t.id
+            WHERE t.id = ? AND t.status = 'pending' AND t.complaint_count = 0
+        """, (track_id,)) as cursor:
+            requested = await cursor.fetchone()
+        if requested is None:
+            return None
+        async with conn.execute(APPROVED_RECORDING_SQL, (requested["source_id"],)) as cursor:
+            if await cursor.fetchone():
+                return None
+
+        artist = requested["artist"]
+        artist_norm = requested["artist_norm"] or norm_key(normalize_artist(artist))
+        title_norm = norm_key(title)
+        async with conn.execute("""
+            SELECT id, title, file_path FROM tracks WHERE status = 'approved'
+              AND (file_hash = ? OR (artist_norm = ? AND title_norm = ?))
+            ORDER BY (file_hash = ?) DESC, id
+        """, (digest, artist_norm, title_norm, digest)) as cursor:
+            existing = next((row for row in await cursor.fetchall() if
+                             metadata_key(row["title"]) == metadata_key(title)
+                             and row["file_path"] and os.path.isfile(row["file_path"])), None)
+        if existing:
+            fallback_id, reward = existing["id"], 0
+        else:
+            async with conn.execute("SELECT 1 FROM tracks WHERE file_hash = ?", (digest,)) as cursor:
+                if await cursor.fetchone():
+                    return None
+            cursor = await conn.execute(INSERT_PENDING_TRACK_SQL, (
+                title, artist, path, digest, _import_audio_source(url), url, user_id, bitrate,
+                duration, duration, "yandex", None, 0, artist_norm, title_norm,
+            ))
+            fallback_id = cursor.lastrowid
+            await conn.execute("UPDATE tracks SET version_note = 'Original' WHERE id = ?", (fallback_id,))
+            await _update_track_status(conn, fallback_id, "approved", None)
+            await conn.execute("DELETE FROM yandex_import_reward_queue WHERE track_id = ? AND user_id = ?",
+                               (track_id, user_id))
+            await _credit_yandex_import_reward(conn, user_id)
+            reward = YANDEX_IMPORT_REWARD
+
+        async with conn.execute("""
+            SELECT destination, position FROM yandex_import_destinations WHERE track_id = ? AND user_id = ?
+        """, (track_id, user_id)) as cursor:
+            for destination, position in await cursor.fetchall():
+                await _apply_import_destination(conn, fallback_id, user_id, destination, position)
+        await conn.execute("DELETE FROM yandex_import_destinations WHERE track_id = ? AND user_id = ?",
+                           (track_id, user_id))
+        likes = dict(await _ordered_likes(conn, user_id))
+        if track_id in likes:
+            await conn.execute("UPDATE OR IGNORE likes SET track_id = ? WHERE user_id = ? AND track_id = ?",
+                               (fallback_id, user_id, track_id))
+            await conn.execute("DELETE FROM likes WHERE user_id = ? AND track_id = ?", (user_id, track_id))
+            order = [item for item, _ in await _ordered_likes(conn, user_id)]
+            await _write_like_order(conn, user_id, order)
+            await _sync_liked_playlist(conn, user_id)
+        await conn.execute("""
+            DELETE FROM yandex_import_wait WHERE track_id = ?
+              AND NOT EXISTS (SELECT 1 FROM yandex_import_destinations d WHERE d.track_id = yandex_import_wait.track_id)
+              AND NOT EXISTS (SELECT 1 FROM likes l WHERE l.track_id = yandex_import_wait.track_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM yandex_import_reward_queue q
+                  WHERE q.track_id = yandex_import_wait.track_id AND q.user_id != ?
+              )
+        """, (track_id, user_id))
+        await conn.commit()
+    return fallback_id, reward, existing is None
+
+
 async def approve_reviewed_yandex_import(candidate: dict, *, replacement=None, reward_for=None) -> int | tuple[int, int] | None:
     """Publish only if the reviewed file and its import link are still current."""
     if replacement:
@@ -897,6 +994,25 @@ async def approve_reviewed_yandex_import(candidate: dict, *, replacement=None, r
         return (track_id, reward if track_id == candidate["id"] else 0) if reward_for is not None else track_id
 
 
+async def is_in_negative_cache(artist_norm: str, title_norm: str, source: str) -> bool:
+    async with get_db() as conn, conn.execute("""
+        SELECT 1 FROM negative_cache
+        WHERE artist_norm = ? AND title_norm = ? AND source = ?
+          AND checked_at > datetime('now', '-24 hours')
+    """, (artist_norm, title_norm, source)) as cursor:
+        return await cursor.fetchone() is not None
+
+
+async def add_to_negative_cache(artist_norm: str, title_norm: str, source: str):
+    async with get_db() as conn:
+        await conn.execute("""
+            INSERT INTO negative_cache (artist_norm, title_norm, source)
+            VALUES (?, ?, ?)
+            ON CONFLICT(artist_norm, title_norm, source) DO UPDATE SET checked_at = CURRENT_TIMESTAMP
+        """, (artist_norm, title_norm, source))
+        await conn.commit()
+
+
 async def save_yandex_import_wait(track_id, reason, retry_at=0):
     async with get_db() as conn:
         if reason:
@@ -919,14 +1035,97 @@ async def get_yandex_import_wait(track_id):
         return dict(row) if row else None
 
 
-async def yandex_import_statuses(track_ids):
+async def claim_yandex_import_retries(now, *, breaker_blocked, limit=10):
+    token = uuid4().hex
+    async with get_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        # Return interrupted work to the wait table, preserving any newer reason.
+        await conn.execute("""
+            INSERT OR IGNORE INTO yandex_import_wait(track_id, reason, retry_at)
+            SELECT r.track_id, r.reason, ? FROM yandex_import_retries r JOIN tracks t ON t.id = r.track_id
+            WHERE r.lease_until <= ? AND t.status = 'pending' AND t.complaint_count = 0
+        """, (now, now))
+        await conn.execute("""
+            UPDATE yandex_import_retries SET token = NULL, lease_until = NULL, reason = NULL
+            WHERE lease_until <= ?
+        """, (now,))
+        async with conn.execute("""
+            SELECT w.track_id, w.reason, s.source_id, t.artist, t.title, t.original_duration,
+                   COALESCE(q.user_id, t.uploaded_by) AS user_id, rec.duration_ms, rec.cover_url,
+                   COALESCE(r.attempts, 0) AS attempts
+            FROM yandex_import_wait w
+            JOIN tracks t ON t.id = w.track_id
+            JOIN yandex_import_submissions s ON s.track_id = t.id
+            JOIN yandex_recordings rec ON rec.source_id = s.source_id
+            LEFT JOIN yandex_import_reward_queue q ON q.track_id = t.id
+            LEFT JOIN yandex_import_retries r ON r.track_id = t.id
+            WHERE w.retry_at <= ? AND t.status = 'pending' AND t.complaint_count = 0
+              AND COALESCE(q.user_id, t.uploaded_by) IS NOT NULL AND r.token IS NULL
+              AND (COALESCE(r.attempts, 0) >= 5 OR NOT ? OR instr(w.reason, 'circuit_breaker') = 0)
+            ORDER BY w.retry_at, w.track_id LIMIT ?
+        """, (now, breaker_blocked, limit)) as cursor:
+            rows = [dict(row) for row in await cursor.fetchall()]
+        for row in rows:
+            track_id = row["track_id"]
+            if row["attempts"] >= 5:
+                await conn.execute("UPDATE tracks SET status = 'failed' WHERE id = ?", (track_id,))
+            else:
+                await conn.execute("""
+                    INSERT INTO yandex_import_retries(track_id, token, lease_until, reason)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET
+                    token = excluded.token, lease_until = excluded.lease_until, reason = excluded.reason
+                """, (track_id, token, now + 900, row["reason"]))
+                row["token"] = token
+            await conn.execute("DELETE FROM yandex_import_wait WHERE track_id = ?", (track_id,))
+        await conn.commit()
+    return rows
+
+
+async def start_yandex_import_retry(track_id, token, now):
+    async with get_db() as conn:
+        cursor = await conn.execute("""
+            UPDATE yandex_import_retries SET attempts = attempts + 1, lease_until = ?
+            WHERE track_id = ? AND token = ? AND lease_until > ? AND attempts < 5
+              AND EXISTS (SELECT 1 FROM tracks WHERE id = ? AND status = 'pending' AND complaint_count = 0)
+        """, (now + 900, track_id, token, now, track_id))
+        await conn.commit()
+        return cursor.rowcount == 1
+
+
+async def finish_yandex_import_retry(track_id, token, *, retry_at=None):
+    async with get_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        if retry_at is not None:
+            await conn.execute("""
+                INSERT OR IGNORE INTO yandex_import_wait(track_id, reason, retry_at)
+                SELECT r.track_id, r.reason, ? FROM yandex_import_retries r JOIN tracks t ON t.id = r.track_id
+                WHERE r.track_id = ? AND r.token = ? AND t.status = 'pending' AND t.complaint_count = 0
+            """, (retry_at, track_id, token))
+        cursor = await conn.execute("""
+            UPDATE tracks SET status = 'failed' WHERE id = ? AND status = 'pending' AND complaint_count = 0
+              AND EXISTS (SELECT 1 FROM yandex_import_retries WHERE track_id = tracks.id AND token = ? AND attempts >= 5)
+              AND (COALESCE(file_path, '') = '' OR EXISTS (SELECT 1 FROM yandex_import_wait WHERE track_id = tracks.id))
+        """, (track_id, token))
+        failed = cursor.rowcount == 1
+        if failed:
+            await conn.execute("DELETE FROM yandex_import_wait WHERE track_id = ?", (track_id,))
+        await conn.execute("""
+            UPDATE yandex_import_retries SET token = NULL, lease_until = NULL, reason = NULL
+            WHERE track_id = ? AND token = ?
+        """, (track_id, token))
+        await conn.commit()
+        return failed
+
+
+async def yandex_import_statuses(track_ids, *, include_wait_reasons=False):
     placeholders = ",".join("?" for _ in track_ids)
     async with get_db() as conn, conn.execute(f"""
         SELECT t.id, CASE WHEN t.status='pending' AND w.track_id IS NOT NULL
-                         THEN 'waiting_source' ELSE t.status END
+                         THEN CASE WHEN ? THEN 'waiting_source:' || w.reason ELSE 'waiting_source' END
+                         ELSE t.status END
         FROM tracks t LEFT JOIN yandex_import_wait w ON w.track_id=t.id
         WHERE t.id IN ({placeholders})
-    """, tuple(track_ids)) as cursor:
+    """, (include_wait_reasons, *track_ids)) as cursor:
         return dict(await cursor.fetchall())
 
 
@@ -1126,13 +1325,16 @@ async def _settle_yandex_import_reward(conn, track_id: int, *, award: bool) -> N
     if row:
         await conn.execute("DELETE FROM yandex_import_reward_queue WHERE track_id = ?", (track_id,))
     if row and award:
-        user_id = row["user_id"]
-        amount = YANDEX_IMPORT_REWARD
-        await conn.execute(POINTS_WITH_XP_SQL, (amount, amount, user_id))
-        await conn.execute(POINTS_TRANSACTION_SQL, (user_id, amount, "import_track"))
-        async with conn.execute("SELECT xp FROM users WHERE id = ?", (user_id,)) as cursor:
-            xp = (await cursor.fetchone())["xp"]
-        await conn.execute("UPDATE users SET level = ? WHERE id = ?", (get_level_by_points(int(xp)), user_id))
+        await _credit_yandex_import_reward(conn, row["user_id"])
+
+
+async def _credit_yandex_import_reward(conn, user_id):
+    amount = YANDEX_IMPORT_REWARD
+    await conn.execute(POINTS_WITH_XP_SQL, (amount, amount, user_id))
+    await conn.execute(POINTS_TRANSACTION_SQL, (user_id, amount, "import_track"))
+    async with conn.execute("SELECT xp FROM users WHERE id = ?", (user_id,)) as cursor:
+        xp = (await cursor.fetchone())["xp"]
+    await conn.execute("UPDATE users SET level = ? WHERE id = ?", (get_level_by_points(int(xp)), user_id))
 
 
 async def _update_track_status(conn, track_id: int, new_status: str, admin_id: int | None) -> int | None:

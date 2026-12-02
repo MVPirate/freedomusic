@@ -5,6 +5,8 @@ import requests
 import json
 import random
 from collections.abc import Iterator
+from contextlib import contextmanager
+from io import StringIO
 from pathlib import Path
 import logging
 from tempfile import TemporaryDirectory
@@ -13,26 +15,126 @@ from time import monotonic
 import uuid
 import re
 import time
+from yt_dlp.networking.exceptions import HTTPError as YdlHTTPError
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 from backend.fkcensor import validate_audio
-from backend.import_runtime import catalog_state, mark, metrics, rejected_candidate_key, source_stage, timed, transient
+from backend.refresh_soundcloud_cookies import ExpiredSoundCloudCookie, soundcloud_cookie_snapshot
+from backend.import_runtime import (
+    catalog_state, mark, metrics, record_hitmo_event, rejected_candidate_key, soundcloud_rate_limited,
+    source_stage, timed, transient,
+)
 
 # Общие функции очистки/сравнения названий, проверки версий и длительности живут в hitmo_parser.py
 try:
-    from .artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS, requires_exact_metadata
+    from .artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS, requires_exact_metadata, strip_cosmetic_version_labels
     from .hitmo_parser import (
         split_artists, clean_title, build_search_queries, match_track, norm, download_from_hitmo,
         duration_ok, mp3_length, has_bad_marker, has_censored_label, candidate_url_key,
     )
 except ImportError:  # модуль запущен не как пакет (backend/ добавлен в sys.path)
-    from artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS, requires_exact_metadata
+    from artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS, requires_exact_metadata, strip_cosmetic_version_labels
     from hitmo_parser import (
         split_artists, clean_title, build_search_queries, match_track, norm, download_from_hitmo,
         duration_ok, mp3_length, has_bad_marker, has_censored_label, candidate_url_key,
     )
 
 logger = logging.getLogger(__name__)
+_sc_cookie_log_lock = Lock()
+_sc_cookies_logged = False
+
+
+def _sc_cookiefile() -> Path | None:
+    global _sc_cookies_logged
+    configured = os.getenv("SOUNDCLOUD_COOKIES", "").strip()
+    if not configured:
+        return None
+    path = Path(configured)
+    with _sc_cookie_log_lock:
+        if path.is_file():
+            return path
+        if not _sc_cookies_logged:
+            logger.warning("SoundCloud: настроенный файл cookies недоступен")
+            _sc_cookies_logged = True
+    return None
+
+
+class _SoundCloudCookieLogger:
+    def debug(self, message):
+        if "Logging in" in message:
+            logger.debug("SoundCloud: yt-dlp подтвердил вход")
+
+    def warning(self, message):
+        if "authorization token is invalid" in message.lower():
+            logger.warning("SoundCloud: cookie_auth_rejected")
+        elif "only available for registered users" in message.lower():
+            logger.warning("SoundCloud: cookie_download_requires_login")
+
+    def error(self, message):
+        pass  # The caller classifies the exception without logging credentials.
+
+
+@contextmanager
+def _sc_ydl(options):
+    global _sc_cookies_logged
+    path = _sc_cookiefile()
+    snapshot = None
+    expired = False
+    if path:
+        try:
+            snapshot = soundcloud_cookie_snapshot(path)
+        except ExpiredSoundCloudCookie:
+            expired = True
+        except (OSError, ValueError):
+            pass
+        with _sc_cookie_log_lock:
+            if not _sc_cookies_logged:
+                if snapshot:
+                    logger.info("SoundCloud: cookies загружены")
+                elif expired:
+                    logger.warning("SoundCloud: cookie_auth_expired")
+                else:
+                    logger.warning("SoundCloud: файл cookies не читается или oauth_token отсутствует")
+                _sc_cookies_logged = True
+    if snapshot:
+        options = {**options, "cookiefile": StringIO(snapshot), "logger": _SoundCloudCookieLogger(),
+                   "no_warnings": False}
+    else:
+        options = {"logger": _SoundCloudCookieLogger(), **options}
+    limited = False
+    try:
+        with yt_dlp.YoutubeDL(options) as downloader:
+            urlopen = downloader.urlopen
+
+            def open_request(request):
+                nonlocal limited
+                try:
+                    return _sc_api_request(urlopen, request)
+                except SoundCloudUnavailable as exc:
+                    limited = str(exc) == "rate_limited"
+                    raise
+
+            downloader.urlopen = open_request
+            yield downloader
+    except Exception as exc:
+        if limited:
+            raise SoundCloudUnavailable("rate_limited") from None
+        if re.search(r"\bHTTP Error 429\b", str(exc)):
+            response = _sc_response(exc)
+            _sc_record_429(getattr(response, "url", "") or "")
+            _sc_pause(429, delay=_sc_retry_after(response))
+            raise SoundCloudUnavailable("rate_limited") from None
+        if snapshot:
+            issue = str(exc)
+            if re.search(r"\bHTTP Error 401\b", issue):
+                logger.warning("SoundCloud: cookie_auth_401")
+            elif re.search(r"\bHTTP Error 403\b", issue):
+                logger.warning("SoundCloud: cookie_access_403")
+            elif "DRM" in issue:
+                logger.info("SoundCloud: drm_with_cookies")
+        raise
+    if limited:
+        raise SoundCloudUnavailable("rate_limited")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 UPLOADS_DIR = BASE_DIR / "uploads"
@@ -43,10 +145,18 @@ PROXIES_FILE = Path(__file__).resolve().parent / "proxies.txt"
 SC_MAX_DOWNLOAD_ATTEMPTS = 4   # сколько кандидатов максимум пробуем скачать на один трек
 SC_MAX_QUERIES = 4             # сколько вариантов поискового запроса максимум
 SC_COOLDOWN_SECONDS = 120
+SC_API_BACKOFF_SECONDS = (2, 4, 8)
+SC_API_MAX_INLINE_WAIT = 60
 SC_METADATA_FORBIDDEN_LIMIT = 3
 _sc_retry_at = 0.0
+_sc_pause_status = 0
 _sc_cooldown_lock = Lock()
 _sc_metadata_forbidden_urls: set[str] = set()
+_sc_api_lock = Lock()
+_sc_api_next_request = 0.0
+_sc_api_resume_at = 0.0
+_sc_429_count = 0
+_sc_429_log_at = 0.0
 
 
 class SoundCloudForbidden(Exception):
@@ -69,30 +179,99 @@ def _sc_in_cooldown() -> bool:
     return soundcloud_cooldown_remaining() > 0
 
 
+def _sc_cooldown_issue():
+    return "rate_limited" if _sc_pause_status == 429 else "cooldown"
+
+
+def _sc_api_interval():
+    try:
+        return 1 / max(0.1, min(2.0, float(os.getenv("SOUNDCLOUD_API_RPS", "1"))))
+    except ValueError:
+        return 1.0
+
+
+def _sc_record_429(url):
+    global _sc_429_count, _sc_429_log_at
+    mark("soundcloud_http_429")
+    with _sc_api_lock:
+        now = monotonic()
+        _sc_429_count += 1
+        if now < _sc_429_log_at:
+            return
+        count = _sc_429_count
+        _sc_429_count = 0
+        _sc_429_log_at = now + 60
+    endpoint = urlsplit(url)
+    logger.warning("SoundCloud rate_limited status=429 count=%s endpoint=%s%s",
+                   count, endpoint.hostname or "", endpoint.path)
+
+
+def _sc_api_request(urlopen, request):
+    global _sc_api_next_request, _sc_api_resume_at
+    url = request if isinstance(request, str) else getattr(request, "url", None) or request.full_url
+    if urlsplit(url).hostname != "api-v2.soundcloud.com":
+        return urlopen(request)
+    method = "GET" if isinstance(request, str) else getattr(request, "method", None) or request.get_method()
+    backoffs = (*SC_API_BACKOFF_SECONDS, None) if method in {"GET", "HEAD"} else (None,)
+    for backoff in backoffs:
+        while True:
+            if _sc_in_cooldown() and _sc_cooldown_issue() == "rate_limited":
+                raise SoundCloudUnavailable("rate_limited")
+            with _sc_api_lock:
+                now = monotonic()
+                wait = max(_sc_api_next_request, _sc_api_resume_at) - now
+                if wait <= 0:
+                    _sc_api_next_request = now + _sc_api_interval()
+                    break
+            time.sleep(wait)
+        try:
+            return urlopen(request)
+        except YdlHTTPError as exc:
+            if exc.status != 429:
+                raise
+            retry_after = _sc_retry_after(exc.response)
+            exc.close()
+            _sc_record_429(url)
+            if backoff is None or (retry_after or 0) > SC_API_MAX_INLINE_WAIT:
+                _sc_pause(429, delay=retry_after)
+                raise SoundCloudUnavailable("rate_limited") from None
+            with _sc_api_lock:
+                _sc_api_resume_at = max(_sc_api_resume_at, monotonic() + max(backoff, retry_after or 0))
+
+
 def _sc_pause(status_code: int = 403, *, delay: float | None = None, reason: str = "search_or_download") -> None:
-    global _sc_retry_at
+    global _sc_retry_at, _sc_pause_status
     delay = SC_COOLDOWN_SECONDS if delay is None else delay
     with _sc_cooldown_lock:
         deadline = monotonic() + delay
-        if deadline <= _sc_retry_at:
+        if deadline <= _sc_retry_at and (_sc_pause_status == 429 or status_code != 429):
             return
-        _sc_retry_at = deadline
-    catalog_state().extend_pause("soundcloud", f"http_{status_code}", delay)
-    logger.warning("SoundCloud pause status=%s reason=%s seconds=%.1f", status_code, reason, delay)
+        new_rate_pause = status_code == 429 and (_sc_pause_status != 429 or monotonic() >= _sc_retry_at)
+        _sc_retry_at = max(_sc_retry_at, deadline)
+        _sc_pause_status = status_code
+        remaining = _sc_retry_at - monotonic()
+    catalog_state().extend_pause("soundcloud", "rate_limited" if status_code == 429 else f"http_{status_code}", remaining)
+    if status_code != 429:
+        logger.warning("SoundCloud pause status=%s reason=%s seconds=%.1f", status_code, reason, delay)
+    elif new_rate_pause:
+        with _sc_api_lock:
+            additional = _sc_429_count
+        logger.warning("SoundCloud pause status=429 state=rate_limited seconds=%.1f additional_429=%s",
+                       remaining, additional)
 
 
-def _sc_http_failure(exc, stage, target):
-    response = None
-    status_match = re.search(r"\bHTTP Error (403|429)\b", str(exc))
+def _sc_response(exc):
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
         response = getattr(exc, "response", None)
         if response is not None:
-            break
+            return response
         exc_info = getattr(exc, "exc_info", None)
         exc = getattr(exc, "cause", None) or exc.__cause__ or (exc_info[1] if exc_info else None)
-    endpoint = urlsplit(getattr(response, "url", "") or "")
+
+
+def _sc_retry_after(response):
     headers = getattr(response, "headers", None) or {}
     raw = headers.get("Retry-After")
     retry = None
@@ -102,6 +281,14 @@ def _sc_http_failure(exc, stage, target):
             retry = max(1.0, retry)
         except (TypeError, ValueError, OverflowError):
             pass
+    return retry
+
+
+def _sc_http_failure(exc, stage, target):
+    response = _sc_response(exc)
+    status_match = re.search(r"\bHTTP Error (403|429)\b", str(exc))
+    endpoint = urlsplit(getattr(response, "url", "") or "")
+    retry = _sc_retry_after(response)
     logger.warning("SoundCloud request stage=%s target=%s endpoint=%s status=%s retry_after=%s",
                    stage, target, f"{endpoint.hostname or ''}{endpoint.path}" or "unknown",
                    getattr(response, "status", None) or (status_match[1] if status_match else "unknown"), retry)
@@ -213,49 +400,46 @@ def _sc_candidate_ok(entry: dict, artist: str, title: str, duration: int, check_
 @timed("soundcloud_search")
 def _sc_search(query: str, limit: int = 10) -> list[dict]:
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True, 'socket_timeout': 10,
+        with _sc_ydl({'quiet': True, 'extract_flat': True, 'socket_timeout': 10,
                                'retries': 1, 'extractor_retries': 0}) as ydl:
             result = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
         return [e for e in ((result or {}).get('entries') or []) if e]
+    except SoundCloudUnavailable:
+        raise
     except Exception as e:
-        if re.search(r"\bHTTP Error 429\b", str(e)):
-            _sc_pause(429, delay=_sc_http_failure(e, "search", "scsearch"), reason="search")
-            raise SoundCloudForbidden("http_429") from e
         if _sc_forbidden(e):
             _sc_http_failure(e, "search", "scsearch")
             raise SoundCloudForbidden("поиск вернул HTTP 403") from e
         if re.search(r"timed?\s*out|timeout", str(e), re.I):
             raise SoundCloudUnavailable("timeout") from e
-        logger.error(f"Ошибка поиска SoundCloud по '{query}': {e}")
+        logger.error(f"Ошибка поиска SoundCloud: {type(e).__name__}")
         raise SoundCloudUnavailable("network") from e
 
 def _sc_list_page(page_url: str) -> list[dict]:
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True, 'socket_timeout': 10,
+        with _sc_ydl({'quiet': True, 'extract_flat': True, 'socket_timeout': 10,
                                'retries': 1, 'extractor_retries': 0}) as ydl:
             result = ydl.extract_info(page_url, download=False)
         return [e for e in ((result or {}).get('entries') or []) if e]
+    except SoundCloudUnavailable:
+        raise
     except Exception as e:
-        if re.search(r"\bHTTP Error 429\b", str(e)):
-            _sc_pause(429, delay=_sc_http_failure(e, "artist_listing", urlsplit(page_url).path),
-                      reason="artist_listing")
-            raise SoundCloudForbidden("http_429") from e
         if _sc_forbidden(e):
             _sc_http_failure(e, "artist_listing", urlsplit(page_url).path)
-        logger.error(f"Ошибка чтения страницы {page_url}: {e}")
+        logger.error(f"Ошибка чтения страницы SoundCloud: {type(e).__name__}")
         return []
 
 def _sc_webpage_url(url: str) -> str | None:
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'socket_timeout': 8,
+        with _sc_ydl({'quiet': True, 'no_warnings': True, 'socket_timeout': 8,
                                'retries': 0, 'extractor_retries': 0}) as ydl_meta:
             info = ydl_meta.extract_info(url, download=False, process=False)
             if info:
                 return info.get('webpage_url') or info.get('permalink_url')
+    except SoundCloudUnavailable:
+        raise
     except Exception as exc:
-        if re.search(r"\bHTTP Error 429\b", str(exc)):
-            _sc_pause(429, delay=_sc_http_failure(exc, "resolve_url", urlsplit(url).path), reason="resolve_url")
-        elif _sc_forbidden(exc):
+        if _sc_forbidden(exc):
             _sc_http_failure(exc, "resolve_url", urlsplit(url).path)
     return None
 
@@ -267,23 +451,22 @@ def _sc_download(url: str, ydl_opts: dict, base_path: Path) -> str | None:
         opts['proxy'] = random.choice(proxy_list)
         logger.info("SoundCloud: использую настроенный прокси.")
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with _sc_ydl(opts) as ydl:
             ydl.download([url])
         mp3_path = base_path.with_suffix('.mp3')
         if mp3_path.exists():
             return str(mp3_path)
+    except SoundCloudUnavailable:
+        raise
     except Exception as e:
-        if re.search(r"\bHTTP Error 429\b", str(e)):
-            _sc_pause(429, delay=_sc_http_failure(e, "download", urlsplit(url).path), reason="download")
-            raise SoundCloudForbidden("http_429") from e
         if "DRM" in str(e):
-            logger.info(f"SoundCloud: трек защищён DRM, беру следующего кандидата ({url})")
+            logger.info(f"SoundCloud: трек защищён DRM, беру следующего кандидата")
             raise SoundCloudCandidateUnavailable("drm") from e
         elif _sc_forbidden(e):
             _sc_http_failure(e, "download", urlsplit(url).path)
             raise SoundCloudForbidden("загрузка вернула HTTP 403") from e
         else:
-            logger.warning(f"SoundCloud: не удалось скачать {url}: {e}")
+            logger.warning(f"SoundCloud: не удалось скачать: {type(e).__name__}")
             if re.search(r"timed?\s*out|timeout", str(e), re.I):
                 raise SoundCloudUnavailable("timeout") from e
     return None
@@ -332,14 +515,16 @@ def inspect_soundcloud_metadata(url: str, match, *, details: dict | None = None)
     if not _sc_public_url(url):
         return "mismatch"
     if _sc_in_cooldown():
-        return "cooldown"
+        return _sc_cooldown_issue()
     try:
-        with yt_dlp.YoutubeDL({
+        with _sc_ydl({
             "quiet": True, "noplaylist": True, "skip_download": True,
             "ignore_no_formats_error": True, "socket_timeout": 8, "retries": 0, "extractor_retries": 0,
             "no_warnings": True, "logger": _SoundCloudMetadataLogger(logger),
         }) as downloader:
             info = downloader.extract_info(url, download=False, process=False)
+    except SoundCloudUnavailable as exc:
+        return str(exc)
     except yt_dlp.utils.DownloadError as exc:
         if _sc_forbidden(exc):
             _sc_http_failure(exc, "track_metadata", urlsplit(url).path)
@@ -351,9 +536,6 @@ def inspect_soundcloud_metadata(url: str, match, *, details: dict | None = None)
             if should_pause:
                 _sc_pause(403, reason="distinct_track_metadata_403")
             return "http_403"
-        if re.search(r"\bHTTP Error 429\b", str(exc)):
-            _sc_pause(429, delay=_sc_http_failure(exc, "track_metadata", urlsplit(url).path), reason="track_metadata")
-            return "http_429"
         if re.search(r"timed?\s*out|timeout", str(exc), re.I):
             return "timeout"
         return "unavailable"
@@ -371,7 +553,8 @@ def inspect_soundcloud_metadata(url: str, match, *, details: dict | None = None)
     if details is not None:
         details.update(expected_title=match.title, expected_artist=match.artist,
                        source_title=label, source_artist=artist, source_duration=info.get("duration"))
-    if has_censored_label(label, match.title) or has_bad_marker(label, match.title):
+    observed_label = strip_cosmetic_version_labels(label) if match.playlist_metadata else label
+    if has_censored_label(observed_label, match.title) or has_bad_marker(observed_label, match.title):
         if details is not None:
             details["reason"] = "version_label_conflict"
         return "mismatch"
@@ -415,7 +598,8 @@ def _iter_matches(artist: str, title: str, duration: int, prefer_uncensored=Fals
             duration_filter = 0 if candidate_match else duration
             if not exact and not _sc_candidate_ok(entry, artist, title, duration_filter, check_artist, allow_short):
                 continue
-            if prefer_uncensored and (not is_soundcloud_url(url) or has_censored_label(label, title)):
+            observed_label = strip_cosmetic_version_labels(label) if candidate_match and candidate_match.playlist_metadata else label
+            if prefer_uncensored and (not is_soundcloud_url(url) or has_censored_label(observed_label, title)):
                 continue
             if candidate_match and candidate_match.confirmed_only and not _sc_public_url(url):
                 url = _sc_webpage_url(url)
@@ -478,7 +662,7 @@ def _sync_download(artist: str, title: str, filename: str, duration: int = 0, *,
                    uploads_dir: Path = UPLOADS_DIR, prefer_uncensored=False,
                    candidate_match=None) -> tuple[str | None, str | None, str | None]:
     if _sc_in_cooldown():
-        return None, "cooldown", None
+        return None, _sc_cooldown_issue(), None
     uploads_dir.mkdir(parents=True, exist_ok=True)
     destination = uploads_dir / f"{(filename or 'track')[:55]}_{uuid.uuid4().hex[:12]}.mp3"
     attempts = 0
@@ -490,36 +674,41 @@ def _sync_download(artist: str, title: str, filename: str, duration: int = 0, *,
             if candidate_match else _iter_matches(artist, title, duration, prefer_uncensored))
     try:
         for attempts, url in enumerate(urls, start=1):
+            expected_duration_ms = candidate_match.duration_ms if candidate_match else None
             if candidate_match and candidate_match.confirmed_only:
                 if attempts > SC_MAX_DOWNLOAD_ATTEMPTS:
                     break
                 rejected_key = rejected_candidate_key("soundcloud", candidate_url_key(url), candidate_match)
-                if catalog_state().read(rejected_key):
+                if not candidate_match.use_provider_duration and catalog_state().read(rejected_key):
                     mark("candidate_rejection_cache_hit")
                     continue
                 details = {}
                 metadata = inspect_soundcloud_metadata(url, candidate_match, details=details)
                 if metadata != "match":
+                    if metadata == "rate_limited":
+                        raise SoundCloudUnavailable(metadata)
                     if metadata != "mismatch":
                         temporary_issue = metadata
                     else:
                         mark("soundcloud_rejected_before_download")
                     if candidate_match.diagnostic_id is not None:
-                        logger.info("SoundCloud: track=%s stage=metadata result=%s url=%s details=%r",
-                                    candidate_match.diagnostic_id, metadata, url, details)
+                        logger.info("SoundCloud: track=%s stage=metadata result=%s path=%s details=%r",
+                                    candidate_match.diagnostic_id, metadata, urlsplit(url).path, details)
                     continue
                 seconds = details.get("source_duration")
-                if isinstance(seconds, (int, float)) and seconds and candidate_match.difference(seconds) > 15000:
+                if candidate_match.use_provider_duration and isinstance(seconds, (int, float)) and seconds >= 60:
+                    expected_duration_ms = round(seconds * 1000)
+                elif isinstance(seconds, (int, float)) and seconds and candidate_match.difference(seconds) > 15000:
                     mark("soundcloud_rejected_before_download")
                     if candidate_match.diagnostic_id is not None:
                         logger.info("SoundCloud: track=%s stage=metadata reason=duration_difference "
-                                    "url=%s expected_ms=%s observed_seconds=%s",
-                                    candidate_match.diagnostic_id, url, candidate_match.duration_ms, seconds)
+                                    "path=%s expected_ms=%s observed_seconds=%s",
+                                    candidate_match.diagnostic_id, urlsplit(url).path, candidate_match.duration_ms, seconds)
                     continue
                 evidence[url] = True
             if _sc_in_cooldown():
                 if best is None:
-                    return None, "cooldown", None
+                    return None, _sc_cooldown_issue(), None
                 break
             try:
                 target = destination.with_suffix(".candidate.mp3") if candidate_match else destination
@@ -536,24 +725,30 @@ def _sync_download(artist: str, title: str, filename: str, duration: int = 0, *,
                     raise
                 logger.info("SoundCloud: кандидат вернул HTTP 403, проверяю другую запись.")
             except SoundCloudCandidateUnavailable as exc:
-                logger.info("SoundCloud: track=%s stage=download result=%s url=%s",
-                            getattr(candidate_match, "diagnostic_id", None), exc, url)
+                logger.info("SoundCloud: track=%s stage=download result=%s path=%s",
+                            getattr(candidate_match, "diagnostic_id", None), exc, urlsplit(url).path)
             except SoundCloudUnavailable as exc:
+                if str(exc) == "rate_limited":
+                    raise
                 temporary_issue = str(exc)
             else:
                 if path:
                     if candidate_match is None:
                         return path, None, url if _sc_public_url(url) else (_sc_webpage_url(url) or url)
                     if candidate_match.confirmed_only:
-                        issue = validate_audio(Path(path), candidate_match.duration_ms)
+                        issue = validate_audio(Path(path), expected_duration_ms)
                         if issue:
                             if profile := metrics.get():
                                 profile.add("soundcloud_rejected_download", download_seconds)
                             Path(path).unlink(missing_ok=True)
-                            if issue == "duration_difference":
+                            if issue == "duration_difference" and not candidate_match.use_provider_duration:
                                 catalog_state().write(rejected_key, issue, 1800)
                             continue
-                    error = candidate_match.difference(mp3_length(path))
+                    seconds = mp3_length(path)
+                    if candidate_match.use_provider_duration:
+                        error = abs(seconds * 1000 - expected_duration_ms)
+                    else:
+                        error = candidate_match.difference(seconds)
                     score = (not evidence[url], error)
                     if best is None or score < best[0]:
                         Path(path).replace(destination)
@@ -570,7 +765,7 @@ def _sync_download(artist: str, title: str, filename: str, duration: int = 0, *,
         if str(exc) != "http_429":
             _sc_pause(reason="search_or_distinct_download_403")
         if best is None:
-            return None, "http_429" if "http_429" in str(exc) else "forbidden", None
+            return None, "rate_limited" if soundcloud_rate_limited(str(exc)) else "forbidden", None
     except SoundCloudUnavailable as exc:
         temporary_issue = str(exc)
 
@@ -608,10 +803,34 @@ async def _download_review_issue(path, match, *, require_confirmation):
     return None
 
 
+async def download_hitmo_for_import(artist, title, uploads_dir, duration, **options):
+    from backend.database import add_to_negative_cache, is_in_negative_cache, norm_key, normalize_artist
+
+    match = options.get("candidate_match")
+    excluded_url = match.excluded_url if match else ""
+    scoped_search = bool(match and (
+        match.preferred_hitmo_url or (excluded_url and candidate_url_key(excluded_url)[0] == "hitmo")
+    ))
+    use_cache = not scoped_search and not (match and match.allow_version_fallback)
+    source = "hitmo_playlist_metadata_v2" if match and match.playlist_metadata else "hitmo"
+    key = (norm_key(normalize_artist(artist)), norm_key(title), source)
+    if use_cache and await is_in_negative_cache(*key):
+        record_hitmo_event("cache_hits")
+        return None, "negative_cache_hit", None
+    result = await download_from_hitmo(artist, title, uploads_dir, duration, **options)
+    if result[1] == "not_found":
+        if scoped_search:
+            return None, "no_alternative", None
+        if use_cache:
+            await add_to_negative_cache(*key)
+    return result
+
+
 async def download_track_smart(track: dict, *, uploads_dir: Path = UPLOADS_DIR,
                                prefer_uncensored=False, candidate_match=None,
                                validate_match=False, keep_review_candidate=False,
-                               add_fallback_cover=True, hold_on_soundcloud=False) -> tuple[str | None, str | None, str | None]:
+                               add_fallback_cover=True, hold_on_soundcloud=False,
+                               soundcloud_only=False) -> tuple[str | None, str | None, str | None]:
     """track = {'artist', 'title', 'duration'?, ...}  ->  (file_path | None, err | None, source_url | None)."""
     artist = track.get('artist') or ''
     title = track.get('title') or ''
@@ -637,11 +856,17 @@ async def download_track_smart(track: dict, *, uploads_dir: Path = UPLOADS_DIR,
     if path:
         return path, None, src
     last_err = err
-    soundcloud_issue = err or "not_found"
-    if hold_on_soundcloud and transient(soundcloud_issue):
+    soundcloud_issue = "rate_limited" if soundcloud_rate_limited(err) else err or "not_found"
+    if soundcloud_only:
+        if review_candidate is not None:
+            path, issue, url, candidate_match.confirmed = review_candidate
+            return path, issue, url
+        return None, soundcloud_issue, None
+    check_hitmo_during_limit = candidate_match and candidate_match.allow_version_fallback and soundcloud_issue == "rate_limited"
+    if hold_on_soundcloud and transient(soundcloud_issue) and not check_hitmo_during_limit:
         if review_candidate:
             Path(review_candidate[0]).unlink(missing_ok=True)
-        return None, f"SoundCloud: {soundcloud_issue}", None
+        return None, "rate_limited" if soundcloud_issue == "rate_limited" else f"SoundCloud: {soundcloud_issue}", None
     logger.info(f"SoundCloud не дал файл ({err}) для {artist} - {title}, пробую Hitmo")
 
     # 2. Hitmo — ЗАПАСНОЙ (через прокси, если SoundCloud не смог)
@@ -649,8 +874,20 @@ async def download_track_smart(track: dict, *, uploads_dir: Path = UPLOADS_DIR,
         if validate_match:
             candidate_match.confirmed = False
         cover_options = {} if add_fallback_cover else {"embed_provider_cover": False}
-        path, err, src = await download_from_hitmo(artist, title, uploads_dir, duration,
-                                                 prefer_uncensored=prefer_uncensored, **match_options, **cover_options)
+        path, err, src = await download_hitmo_for_import(artist, title, uploads_dir, duration,
+                                                       prefer_uncensored=prefer_uncensored, **match_options, **cover_options)
+        if err == "base_version_available" and review_candidate is None:
+            return None, err, src
+        if (err in {"version_label_conflict", "extra_artists"} and review_candidate is None
+                and not transient(soundcloud_issue)):
+            return None, err, None
+        if err in {"circuit_breaker_open", "negative_cache_hit", "not_found"}:
+            if err == "circuit_breaker_open":
+                err = "circuit_breaker"
+            elif err == "not_found":
+                err = "hitmo_not_found"
+            if review_candidate is None:
+                return None, "rate_limited" if soundcloud_issue == "rate_limited" else err, None
         if path and validate_match:
             err = await _download_review_issue(
                 path, candidate_match, require_confirmation=keep_review_candidate or candidate_match.confirmed_only,
@@ -683,6 +920,8 @@ async def download_track_smart(track: dict, *, uploads_dir: Path = UPLOADS_DIR,
     if review_candidate:
         path, issue, url, candidate_match.confirmed = review_candidate
         return path, issue, url
+    if soundcloud_issue == "rate_limited":
+        return None, soundcloud_issue, None
     if validate_match:
         return None, f"SoundCloud: {soundcloud_issue}; Hitmo: {err or 'not_found'}", None
     return None, (last_err or "not_found"), None
@@ -700,15 +939,17 @@ def _sync_download_by_url(
         ydl_opts['proxy'] = proxy
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with (_sc_ydl(ydl_opts) if is_soundcloud_url(url) else yt_dlp.YoutubeDL(ydl_opts)) as ydl:
             info = ydl.extract_info(url, download=True)
             webpage_url = info.get('webpage_url', url)
         
         mp3_path = base_path.with_suffix('.mp3')
         if mp3_path.exists():
             return str(mp3_path), None, webpage_url
+    except SoundCloudUnavailable as exc:
+        return None, str(exc), None
     except Exception as e:
-        logger.error(f"Ошибка скачивания по ссылке {url}: {e}")
+        logger.error(f"Ошибка скачивания по ссылке: {type(e).__name__}")
         return None, "error", None
     return None, "error", None
 
@@ -726,7 +967,7 @@ async def download_from_youtube_url(url: str, artist: str, title: str) -> tuple[
 
 def find_soundcloud_link(query: str) -> str | None:
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True}) as ydl:
+        with _sc_ydl({'quiet': True, 'extract_flat': True}) as ydl:
             result = ydl.extract_info(f"scsearch5:{query} audio", download=False)
             entries = result.get('entries', [])
             for entry in entries:
@@ -735,15 +976,19 @@ def find_soundcloud_link(query: str) -> str | None:
                 if url and (not duration or duration > 30):
                     webpage_url = None
                     try:
-                        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl_meta:
+                        with _sc_ydl({'quiet': True, 'no_warnings': True}) as ydl_meta:
                             info = ydl_meta.extract_info(url, download=False, process=False)
                             if info:
                                 webpage_url = info.get('webpage_url') or info.get('permalink_url')
+                    except SoundCloudUnavailable:
+                        raise
                     except Exception:
                         pass
                     return webpage_url or url
+    except SoundCloudUnavailable:
+        return None
     except Exception as e:
-        logger.error(f"Ошибка поиска ссылки SoundCloud: {e}")
+        logger.error(f"Ошибка поиска ссылки SoundCloud: {type(e).__name__}")
     return None
 
 def fix_audio_tags(file_path: str, artist: str, title: str) -> None:
@@ -772,7 +1017,7 @@ def ensure_track_has_cover(file_path: str, artist: str, title: str) -> bool:
     try:
         main_artist = (split_artists(artist) or [artist])[0]
         query = f"{main_artist} {clean_title(title)}".strip()
-        with yt_dlp.YoutubeDL({'quiet': True, 'skip_download': True}) as ydl:
+        with _sc_ydl({'quiet': True, 'skip_download': True}) as ydl:
             result = ydl.extract_info(f"scsearch3:{query}", download=False)
         for entry in ((result or {}).get('entries') or []):
             if not entry:
@@ -791,8 +1036,10 @@ def ensure_track_has_cover(file_path: str, artist: str, title: str) -> bool:
             if embed_cover_bytes(file_path, response.content):
                 logger.info(f"Обложка (JPEG) успешно добавлена для {artist} - {title}")
                 return True
+    except SoundCloudUnavailable:
+        return False
     except Exception as e:
-        logger.error(f"Ошибка при добавлении обложки для {artist} - {title}: {e}")
+        logger.error(f"Ошибка при добавлении обложки: {type(e).__name__}")
     return False
 
 # --- СКАЧИВАНИЕ ПО ПРЯМОЙ ССЫЛКЕ (для /import одиночного трека) ---
@@ -802,14 +1049,16 @@ def _sync_download_direct_url(url: str, filename: str):
     base_path = UPLOADS_DIR / unique_filename
     ydl_opts = _get_ydl_opts(base_path)
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with (_sc_ydl(ydl_opts) if is_soundcloud_url(url) else yt_dlp.YoutubeDL(ydl_opts)) as ydl:
             info = ydl.extract_info(url, download=True)
             webpage_url = info.get('webpage_url', url)
         mp3_path = base_path.with_suffix('.mp3')
         if mp3_path.exists():
             return str(mp3_path), None, webpage_url
+    except SoundCloudUnavailable as exc:
+        return None, str(exc), None
     except Exception as e:
-        logger.error(f"Ошибка скачивания по прямой ссылке {url}: {e}")
+        logger.error(f"Ошибка скачивания по прямой ссылке: {type(e).__name__}")
         return None, "error", None
     return None, "error", None
 

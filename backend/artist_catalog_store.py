@@ -237,15 +237,30 @@ _DOTTED_ARTIST_INITIALS = re.compile(r"(?:[a-z]\.)+[a-z]\.?")
 _QUOTED_TITLE_LETTER = re.compile(r"(?<!\w)(['\"])([a-z])\1(?!\w)")
 _UPLOAD_SUFFIX = re.compile(r"\s*(?:\[(?:official music(?: video)?|official audio|lyrics)\]|"
                             r"\((?:official music(?: video)?|official audio|lyrics)\)|\.mp3)$")
+_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "`": "'", "ʼ": "'"})
+_YANDEX_SOUNDTRACK = re.compile(r"\s*\((?:из фильма\b[^()]*|ost|саундтрек)\)", re.IGNORECASE)
+_STANDARD_ALBUM_VERSION = re.compile(r"\s*\(album version(?:\s*\(explicit\))?\)$")
+_ORIGINAL_VOCAL_SUFFIX = re.compile(r"\s*\(original vocal version\)$")
+_COSMETIC_VERSION = re.compile(
+    r"\s*\((?:clean|explicit|radio version|remastered \d{4})\)", re.IGNORECASE,
+)
+
+
+def strip_cosmetic_version_labels(title: str) -> str:
+    return _COSMETIC_VERSION.sub("", title)
+_PLANET_ROCK_ALIAS = re.compile(r"^don't stop\s*(?:\.{2,}|…)\s*planet rock(?=\s|$)")
 
 
 def _comparison_title(title: str) -> str:
-    key = recording_title_key(title)
+    key = recording_title_key(title).translate(_APOSTROPHES)
     while (clean := _UPLOAD_SUFFIX.sub("", key)) != key:
         key = clean
+    key = _STANDARD_ALBUM_VERSION.sub("", key)
+    key = _PLANET_ROCK_ALIAS.sub("planet rock", key)
     key = re.sub(r"^\d{1,2}\.\s+(?=\D)", "", key)
     key = re.sub(r"(?<=\w),(?!\w)", "", key)
     key = _QUOTED_TITLE_LETTER.sub(r"\2", key)
+    key = re.sub(r"(?<=\w)'(?=\s|$)", "", key)
     return re.sub(r"\s*[-–—]\s*", "-", key)
 
 
@@ -285,6 +300,30 @@ def recording_title_key(title: str) -> str:
     return key
 
 
+_FALLBACK_SUFFIX = re.compile(
+    r"^(.*?)\s*(?:\(([^()]+)\)|\[([^\[\]]+)\]|\s+[-–—]\s+([^()\[\]]+))$"
+)
+_FALLBACK_VERSION = re.compile(
+    r"\b(?:live|remix|ремикс|remaster(?:ed)?|radio (?:edit|version|mix)|lp version|original vocal version|"
+    r"clean|explicit|концертная версия)\b",
+    re.IGNORECASE,
+)
+
+
+def base_version_title(title: str) -> str | None:
+    base = title.strip()
+    while suffix := _FALLBACK_SUFFIX.fullmatch(base):
+        label = next(label for label in suffix.groups()[1:] if label is not None)
+        if not _FALLBACK_VERSION.search(label) or re.search(_FEATURE_MARKER, label, re.IGNORECASE):
+            break
+        base = suffix[1].strip()
+    return base if base and base != title.strip() else None
+
+
+def _version_core(title: str) -> str:
+    return _comparison_title(base_version_title(title) or title)
+
+
 @dataclass
 class ArtistImportMatch:
     artist: str
@@ -294,17 +333,38 @@ class ArtistImportMatch:
     excluded_url: str = ""
     confirmed_only: bool = False
     diagnostic_id: int | None = None
+    use_provider_duration: bool = False
+    allow_version_fallback: bool = False
+    preferred_hitmo_url: str = ""
+    accept_original_vocal: bool = False
+    playlist_metadata: bool = False
 
     def matches(self, title: str, artist: str = "") -> bool:
         return self.mismatch(title, artist) is None
 
     def mismatch(self, title: str, artist: str = "") -> str | None:
-        def normalize_initials(keys: set[str]) -> set[str]:
-            return {key.replace(".", "") if _DOTTED_ARTIST_INITIALS.fullmatch(key) else key for key in keys}
+        def normalize_credits(keys: set[str]) -> set[str]:
+            normalized = {key.replace(".", "") if _DOTTED_ARTIST_INITIALS.fullmatch(key) else
+                          re.sub(r"(?<=\w)'(?=\w)", "", key.translate(_APOSTROPHES)) for key in keys}
+            soulsonic = {"the soul sonic force", "soul sonic force", "the soulsonic force", "soulsonic force"}
+            if normalized & soulsonic:
+                normalized = (normalized - soulsonic) | {"soulsonic force"}
+            # Keep the full credit when the same list also contains its unique, long first name.
+            return {key for key in normalized if " " in key or len(key) < 8 or
+                    sum(other.startswith(key + " ") for other in normalized) != 1}
 
-        expected_title, expected_featured = _title_and_featured_artists(recording_title_key(self.title))
-        expected = _comparison_title(_without_producer_credit(expected_title))
-        expected_artists = normalize_initials(artist_credit_keys(self.artist) | expected_featured)
+        expected_title, expected_featured = _title_and_featured_artists(
+            recording_title_key(_YANDEX_SOUNDTRACK.sub("", self.title)),
+        )
+        def compare_title(value):
+            return _comparison_title(strip_cosmetic_version_labels(value) if self.playlist_metadata else value)
+
+        expected = compare_title(_without_producer_credit(expected_title))
+        expected_artists = normalize_credits(artist_credit_keys(self.artist) | expected_featured)
+        main_credit = split_artist_credits(self.artist)[:1]
+        main_artist = normalize_credits({metadata_key(name) for name in main_credit})
+        if self.playlist_metadata:
+            expected_artists -= {"boo", "marley marl"} - main_artist
 
         def compare(candidate_title: str, candidate_artist: str) -> str | None:
             plain_title, featured = _title_and_featured_artists(_UPLOAD_SUFFIX.sub("", recording_title_key(candidate_title)))
@@ -314,16 +374,21 @@ class ArtistImportMatch:
             if (credit and len(primary) >= 2 and not _VERSION_MARKER.search(credit[1])
                     and artist_credit_keys(credit[1]) == primary):
                 plain_title = plain_title[:credit.start()]
-            observed = _comparison_title(plain_title)
+            observed = compare_title(plain_title)
+            if self.accept_original_vocal:
+                observed = _ORIGINAL_VOCAL_SUFFIX.sub("", observed)
             same_title = observed == expected or (
                 ("/" not in expected and _TITLE_SLASH_SEPARATOR.sub(" ", observed) == expected)
                 or ("/" not in observed and _TITLE_SLASH_SEPARATOR.sub(" ", expected) == observed)
             )
             if not same_title:
-                if requires_exact_metadata(expected_title) or requires_exact_metadata(plain_title):
+                if (_version_core(expected_title) == _version_core(plain_title)
+                        or requires_exact_metadata(expected_title) or requires_exact_metadata(plain_title)):
                     return "version_label_conflict"
                 return "title_mismatch"
-            credits = normalize_initials(primary | featured)
+            credits = normalize_credits(primary | featured)
+            if self.playlist_metadata and main_artist and main_artist <= normalize_credits(primary):
+                return None
             missing, extra = expected_artists - credits, credits - expected_artists
             if missing and extra:
                 return "conflicting_artists"
@@ -338,7 +403,7 @@ class ArtistImportMatch:
         credit = _PARENTHETICAL_CREDIT.search(title)
         if (reason == "title_mismatch" and credit and re.search(_FEATURE_MARKER, credit[1], re.I)
                 and _comparison_title(title[:credit.start()]) == expected):
-            observed_artists = normalize_initials(artist_credit_keys(credit[1]))
+            observed_artists = normalize_credits(artist_credit_keys(credit[1]))
             if expected_artists - observed_artists and observed_artists - expected_artists:
                 return "conflicting_artists"
         for separator in re.finditer(r"\s*[-–—]\s*", title):

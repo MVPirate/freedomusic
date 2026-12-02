@@ -15,13 +15,14 @@ from backend import artist_catalog, database, fkcensor
 from backend.artist_catalog_store import ArtistImportMatch, RECORDING_COVER_SQL
 from backend.downloader import (
     UPLOADS_DIR, download_track_smart, fix_audio_tags, inspect_soundcloud_metadata, soundcloud_cooldown_remaining,
+    download_hitmo_for_import as download_from_hitmo,
 )
 from backend import downloader
 from backend.hitmo_parser import check_hitmo_metadata
-from backend.hitmo_parser import candidate_url_key, download_from_hitmo, prepare_hitmo
+from backend.hitmo_parser import candidate_url_key, prepare_hitmo
 from backend.import_runtime import (
     Profile, SOURCE_LIMITS, WORKERS, cache_key, catalog_state, file_signature, mark, measure, metrics,
-    record_source_result, source_slots, timed, transient,
+    record_source_result, soundcloud_rate_limited, source_slots, timed, transient,
 )
 
 
@@ -34,7 +35,7 @@ def review_candidate(track: dict, *, explain: bool = False) -> str:
         return "missing_audio"
     if not track["duration_ms"]:
         return "unknown_duration"
-    match = ArtistImportMatch(track["artist"], track["title"], track["duration_ms"])
+    match = ArtistImportMatch(track["artist"], track["title"], track["duration_ms"], playlist_metadata=True)
     url = track["source_url"]
     path = Path(track["file_path"])
     if track["source"] == fkcensor.AUDIO_SOURCE.lower():
@@ -53,7 +54,8 @@ def review_candidate(track: dict, *, explain: bool = False) -> str:
                 "mismatch": "unconfirmed_soundcloud_metadata" if not details else details["reason"],
                 "unavailable": "soundcloud_metadata_unavailable",
                 "http_403": "soundcloud_http_403",
-                "http_429": "soundcloud_http_429",
+                "http_429": "soundcloud_rate_limited",
+                "rate_limited": "soundcloud_rate_limited",
                 "timeout": "soundcloud_timeout",
                 "cooldown": SOUNDCLOUD_DEFERRED,
             }[metadata]
@@ -81,7 +83,7 @@ def review_candidate(track: dict, *, explain: bool = False) -> str:
 
 def stored_key(track, signature):
     return cache_key("verify", track["source_id"], track["source"], track["source_url"], track["artist"],
-                     track["title"], track["duration_ms"], track["media_revision"], signature)
+                     track["title"], track["duration_ms"], track["media_revision"], signature, "playlist_metadata_v2")
 
 
 def remember_verified(track):
@@ -129,6 +131,8 @@ async def verify_stored(track, *, explain=True):
     try:
         if slots:
             if pause := state.read(f"source-pause:{provider}"):
+                if provider == "soundcloud" and soundcloud_rate_limited(pause[0]):
+                    return "soundcloud_rate_limited"
                 return f"{provider}_{pause[0]}_cooldown"
             token = state.claim(scope, SOURCE_LIMITS[provider])
             if token is None:
@@ -149,7 +153,7 @@ async def verify_stored(track, *, explain=True):
         # A persistently forbidden URL must not consume each new provider retry window.
         pause = state.read(f"source-pause:{provider}")
         ttl = (900 if status == "http_403" else max(1, pause[1] - time.time())
-               if pause and ("cooldown" in result or status == "http_429") else 30)
+               if pause and ("cooldown" in result or soundcloud_rate_limited(status)) else 30)
         state.write(key, result, ttl)
     elif not transient(result):
         state.write(key, result, 14 * 86400)
@@ -185,7 +189,9 @@ async def search_replacement(track: dict, *, apply: bool, fkcensor_only: bool = 
                 index_issue = issue
         if not path and not fkcensor_only:
             match = ArtistImportMatch(track["artist"], track["title"], duration_ms,
-                                      excluded_url=old_url, confirmed_only=True, diagnostic_id=track["id"])
+                                      excluded_url=old_url, confirmed_only=True, diagnostic_id=track["id"],
+                                      allow_version_fallback=bool(track.get("allow_version_fallback")),
+                                      playlist_metadata=True)
             started = time.monotonic()
             if hitmo_only or soundcloud_only:
                 if hitmo_only:
@@ -193,6 +199,8 @@ async def search_replacement(track: dict, *, apply: bool, fkcensor_only: bool = 
                         track["artist"], track["title"], directory, round(duration_ms / 1000),
                         prefer_uncensored=True, candidate_match=match, embed_provider_cover=False,
                     )
+                    if issue == "not_found":
+                        issue = "hitmo_not_found"
                 else:
                     path, issue, url = await downloader.download_track_from_youtube(
                         track["artist"], track["title"], round(duration_ms / 1000), uploads_dir=directory,
@@ -210,8 +218,13 @@ async def search_replacement(track: dict, *, apply: bool, fkcensor_only: bool = 
             print(f"#{track['id']} replacement provider={provider} result={issue or ('candidate' if path else 'not_found')} "
                   f"elapsed={time.monotonic() - started:.2f}s", flush=True)
         if not path:
-            pending_issue = index_issue if transient(index_issue) else issue
-            return f"deferred:{pending_issue}" if transient(pending_issue) else None
+            if issue == "base_version_available" and url:
+                track["hitmo_base_url"] = url
+                return issue
+            if issue in {"version_label_conflict", "extra_artists"}:
+                return issue
+            pending_issue = index_issue if issue != "rate_limited" and transient(index_issue) else issue
+            return f"deferred:{pending_issue}" if transient(pending_issue) or pending_issue == "hitmo_not_found" else None
         source = database._import_audio_source(url)
         if not apply:
             return f"eligible_with_{source}"
@@ -250,9 +263,20 @@ async def search_replacement(track: dict, *, apply: bool, fkcensor_only: bool = 
 async def search_once(track, *, apply, fkcensor_only=False, allow_fkcensor=True, uploads_dir=None,
                       hold_on_soundcloud=False, reward_for=None):
     state = catalog_state()
+    allow_version_fallback = track.get("allow_version_fallback")
     key = cache_key("search", track["source_id"], track["artist"], track["title"], track["duration_ms"],
-                    track["source_url"], fkcensor_only, allow_fkcensor, hold_on_soundcloud)
-    if cached := state.read(key):
+                    track["source_url"], fkcensor_only, allow_fkcensor, hold_on_soundcloud, "playlist_metadata_v2",
+                    *(("version_fallback",) if allow_version_fallback else ()))
+
+    def cached_search():
+        cached = state.read(key)
+        if cached and allow_version_fallback and cached[0] in {
+            "not_found", "deferred:hitmo_not_found", "deferred:negative_cache_hit",
+        }:
+            return None
+        return cached
+
+    if cached := cached_search():
         mark("search_cache_hit")
         return None if cached[0] == "not_found" else cached[0]
     scope = f"recording:{track['source_id']}"
@@ -261,7 +285,7 @@ async def search_once(track, *, apply, fkcensor_only=False, allow_fkcensor=True,
         mark("duplicate_recording_deferred")
         return "deferred:recording_busy"
     try:
-        if cached := state.read(key):
+        if cached := cached_search():
             return None if cached[0] == "not_found" else cached[0]
         if apply:
             current = await database.get_track_by_id(track["id"])
@@ -273,11 +297,14 @@ async def search_once(track, *, apply, fkcensor_only=False, allow_fkcensor=True,
                                           allow_fkcensor=allow_fkcensor, uploads_dir=uploads_dir,
                                           **({"hold_on_soundcloud": True} if hold_on_soundcloud else {}),
                                           **({"reward_for": reward_for} if reward_for is not None else {}))
-        if result is None:
+        if result is None and not allow_version_fallback:
             state.write(key, "not_found", 1800)
         elif isinstance(result, str) and result.startswith("deferred:") and "source_busy" not in result:
+            if allow_version_fallback and result in {"deferred:hitmo_not_found", "deferred:negative_cache_hit"}:
+                return result
             ttl = 120 if "cooldown" in result or "http_4" in result else 30
-            if "soundcloud" in result.lower() and ("cooldown" in result or "http_429" in result):
+            if "rate_limited" in result or ("soundcloud" in result.lower() and
+                                           ("cooldown" in result or soundcloud_rate_limited(result))):
                 if pause := state.read("source-pause:soundcloud"):
                     ttl = max(1, pause[1] - time.time())
             state.write(key, result, ttl)
@@ -290,7 +317,7 @@ def soundcloud_retry_at(track, state):
     cached = state.read(stored_key(track, file_signature(track["file_path"]))) if track["file_path"] else None
     pause = state.read("source-pause:soundcloud")
     deadlines = [pause[1]] if pause else []
-    if cached and any(status in cached[0] for status in ("http_403", "http_429", "cooldown")):
+    if cached and (soundcloud_rate_limited(cached[0]) or "http_403" in cached[0] or "cooldown" in cached[0]):
         deadlines.append(cached[1])
     return max(deadlines, default=0)
 

@@ -5,6 +5,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -153,13 +154,46 @@ def _state(catalog):
 
 def transient(result):
     return any(word in (result or "") for word in (
-        "http_403", "http_429", "cooldown", "timeout", "unavailable", "forbidden", "source_busy", "download_error", "network",
-    ))
+        "http_403", "http_429", "cooldown", "timeout", "unavailable", "forbidden", "source_busy", "download_error",
+        "network", "circuit_breaker", "negative_cache_hit", "rate_limited",
+    )) or bool(re.search(r"\bhttp_5\d\d\b", result or ""))
+
+
+def import_retry_delay(issue):
+    reason = (issue or "").rsplit(":", 1)[-1].strip()
+    return {"circuit_breaker": 300, "circuit_breaker_open": 300, "timeout": 120,
+            "rate_limited": 300, "soundcloud_rate_limited": 300,
+            "negative_cache_hit": 86400, "hitmo_not_found": 86400}.get(reason)
+
+
+def soundcloud_rate_limited(issue):
+    return "rate_limited" in (issue or "") or "http_429" in (issue or "")
+
+
+def _source_pause_issue(provider, issue):
+    if provider == "soundcloud" and soundcloud_rate_limited(issue):
+        return "rate_limited"
+    return f"{issue}_cooldown"
 
 
 def mark(stage):
     if profile := metrics.get():
         profile.add(stage, 0)
+
+
+_hitmo_metrics = Counter()
+_hitmo_metrics_lock = Lock()
+
+
+def record_hitmo_event(event):
+    mark(event)
+    with _hitmo_metrics_lock:
+        _hitmo_metrics[event] += 1
+
+
+def get_hitmo_metrics():
+    with _hitmo_metrics_lock:
+        return dict(_hitmo_metrics)
 
 
 def rejected_candidate_key(provider, url, match):
@@ -189,7 +223,7 @@ def source_stage(provider):
             state = catalog_state()
             pause = state.read(f"source-pause:{provider}")
             if pause:
-                return None, f"{pause[0]}_cooldown", None
+                return None, _source_pause_issue(provider, pause[0]), None
             scope = f"source:{provider}"
             slots = source_slots(provider)
             with measure("source_wait"):
@@ -197,7 +231,7 @@ def source_stage(provider):
             try:
                 pause = state.read(f"source-pause:{provider}")
                 if pause:
-                    return None, f"{pause[0]}_cooldown", None
+                    return None, _source_pause_issue(provider, pause[0]), None
                 token = state.claim(scope, SOURCE_LIMITS[provider])
                 if not token:
                     return None, "source_busy", None

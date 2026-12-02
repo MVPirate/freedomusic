@@ -26,17 +26,35 @@ from urllib.parse import quote, urljoin, urlparse, parse_qs, urlencode, urlunpar
 import requests
 import urllib3
 from backend.fkcensor import MAX_AUDIO_BYTES, validate_audio
+from backend.source_health import SourceCircuitBreaker
 from backend.import_runtime import cache_key, catalog_state, mark, measure, metrics, rejected_candidate_key, source_stage, timed, transient
+from backend.import_runtime import record_hitmo_event
 
 try:
-    from .artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
+    from .artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS, ArtistImportMatch, base_version_title, strip_cosmetic_version_labels
 except ImportError:  # модуль запущен не как пакет (backend/ добавлен в sys.path)
-    from artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS
+    from artist_catalog_store import AUTO_REVIEW_TOLERANCE_MS, ArtistImportMatch, base_version_title, strip_cosmetic_version_labels
 
 # Отключаем спам про невалидные SSL-сертификаты в консоли
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
+hitmo_breaker = SourceCircuitBreaker("Hitmo", failure_threshold=3, recovery_timeout=300)
+
+
+def _network_issue(error):
+    response = getattr(error, "response", None)
+    if response is not None and 500 <= response.status_code < 600:
+        return f"http_{response.status_code}"
+    if isinstance(error, (TimeoutError, requests.exceptions.Timeout)):
+        return "timeout"
+    if isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        return "timeout" if "timed out" in str(error).lower() else "network"
+    return None
+
+
+def _is_network_issue(issue):
+    return issue in {"timeout", "network"} or bool(re.fullmatch(r"http_5\d\d", issue or ""))
 
 # BeautifulSoup опционален — если не установлен, используется regex-фолбэк
 try:
@@ -326,10 +344,9 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-# Допуск по длительности: max(8 сек, 5% от ожидаемой). Замедленные/ускоренные версии обычно
-# отличаются на 10-30%, поэтому проходят только «родные» версии. Настраивается через .env.
-DURATION_TOLERANCE_PCT = _env_float("DURATION_TOLERANCE_PCT", 0.05)
-DURATION_TOLERANCE_MIN = _env_float("DURATION_TOLERANCE_MIN", 8.0)
+# Допуск общего фильтра длительности. Настраивается через .env.
+DURATION_TOLERANCE_PCT = _env_float("DURATION_TOLERANCE_PCT", 0.10)
+DURATION_TOLERANCE_MIN = _env_float("DURATION_TOLERANCE_MIN", 15.0)
 
 
 def duration_ok(actual: float, expected: float) -> bool:
@@ -348,6 +365,7 @@ def mp3_length(path) -> float:
 
 
 HITMO_MAX_DOWNLOADS = 3   # сколько кандидатов максимум скачиваем на один трек (если длительность не сошлась)
+HITMO_TRANSFER_BUDGET = 90
 HITMO_MAX_PAGE_FETCHES = 14  # сколько страниц треков максимум открываем на один трек
 
 
@@ -364,6 +382,7 @@ def _make_session() -> requests.Session:
     s.headers.update(HEADERS)
     if HITMO_PROXY:
         s.proxies.update({"http": HITMO_PROXY, "https": HITMO_PROXY})
+        logger.info("Hitmo: прокси настроен")
     return s
 
 
@@ -374,7 +393,7 @@ def _get(session: requests.Session, url: str, *, timeout=(6, 15), stream: bool =
         r = session.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True, verify=False, stream=stream)
         return r, None
     except requests.exceptions.RequestException as e:
-        return None, f"{type(e).__name__}: {str(e)[:120]}"
+        return None, _network_issue(e) or type(e).__name__
 
 
 def _alive_hosts() -> list[str]:
@@ -445,7 +464,8 @@ def _page_signature(page: str, with_description: bool = True) -> str:
 
 
 def _headline_mismatch(headline: str, match) -> str | None:
-    if has_bad_marker(headline, match.title) or has_censored_label(headline, match.title):
+    observed = strip_cosmetic_version_labels(headline) if match.playlist_metadata else headline
+    if has_bad_marker(observed, match.title) or has_censored_label(observed, match.title):
         return "version_label_conflict"
     reasons = [match.mismatch(text) for text in headline.split(" | ")]
     if None in reasons:
@@ -530,6 +550,35 @@ def _iter_matches(session: requests.Session, artist: str, title: str, state: dic
     или 'network' (сайт недоступен/блокирует).
     """
     reached = False
+    if candidate_match and candidate_match.preferred_hitmo_url:
+        url = candidate_match.preferred_hitmo_url
+        origin = urlparse(url)
+        if f"{origin.scheme}://{origin.netloc}" not in _alive_hosts():
+            state["status"] = "network"
+            return
+        response, issue = _get(session, url)
+        _remember_request_issue(state, response, issue)
+        state["status"] = "network" if response is None or response.status_code != 200 else "not_found"
+        if response is not None and response.status_code == 200 and (
+            candidate_url_key(response.url or url) == candidate_url_key(url)
+            and _headline_mismatch(_page_signature(response.text, with_description=False), candidate_match) is None
+        ):
+            yield url, response.text
+        return
+
+    fallback_title = base_version_title(title) if candidate_match and candidate_match.allow_version_fallback else None
+    fallback_match = ArtistImportMatch(
+        artist, fallback_title, candidate_match.duration_ms, accept_original_vocal=True,
+        playlist_metadata=candidate_match.playlist_metadata,
+    ) if fallback_title else None
+
+    def remember_conflict(reason, headline, url):
+        if reason in {"version_label_conflict", "extra_artists"}:
+            state.setdefault("metadata_conflict", reason)
+        if (reason == "version_label_conflict" and fallback_match and "base_version_url" not in state
+                and _headline_mismatch(headline, fallback_match) is None):
+            state["base_version_url"] = url
+
     seen = {candidate_url_key(candidate_match.excluded_url)} if candidate_match and candidate_match.excluded_url else set()
     fetched = 0
     if use_prepared and candidate_match and candidate_match.confirmed_only:
@@ -537,32 +586,33 @@ def _iter_matches(session: requests.Session, artist: str, title: str, state: dic
             url = prepared[0]
             key = candidate_url_key(url)
             if key not in seen and key[0] == "hitmo":
-                response, _ = _get(session, url)
+                response, why = _get(session, url)
+                _remember_request_issue(state, response, why)
                 if (response is not None and response.status_code == 200
                         and candidate_url_key(response.url or url)[0] == "hitmo"
-                        and candidate_url_key(response.url or url) not in seen
-                        and _headline_mismatch(_page_signature(response.text, with_description=False),
-                                               candidate_match) is None):
+                        and candidate_url_key(response.url or url) not in seen):
                     seen.add(key)
                     seen.add(candidate_url_key(response.url or url))
-                    yield url, response.text
+                    headline = _page_signature(response.text, with_description=False)
+                    reason = _headline_mismatch(headline, candidate_match)
+                    if reason is None:
+                        yield url, response.text
+                    else:
+                        remember_conflict(reason, headline, url)
 
     for q in build_search_queries(artist, title):
         logger.info(f"[Hitmo] Пробую поиск по запросу: '{q}'")
         hosts = _alive_hosts()
         if not hosts:
             logger.warning("[Hitmo] все зеркала в паузе после сбоев — пропускаю поиск")
-            state["status"] = "not_found" if reached else "network"
+            state["status"] = "network"
             return
 
         responded = False
         for host in hosts:
             r, why = _get(session, f"{host}/search?q={quote(q)}")
             if r is None or r.status_code != 200:
-                if r is not None and r.status_code in {403, 429}:
-                    state["temporary_issue"] = f"http_{r.status_code}"
-                elif why:
-                    state["temporary_issue"] = "timeout" if "timeout" in why.lower() else "network"
+                _remember_request_issue(state, r, why)
                 _mark_down(host, why or f"HTTP {r.status_code}")
                 continue
             cands = _extract_candidates(r.text, host)
@@ -583,16 +633,17 @@ def _iter_matches(session: requests.Session, artist: str, title: str, state: dic
                 if fetched >= HITMO_MAX_PAGE_FETCHES:
                     state["status"] = "not_found"
                     return
-                if cands[url] and (has_bad_marker(cands[url], title)
-                                   or prefer_uncensored and has_censored_label(cands[url], title)):
+                label = cands[url]
+                if candidate_match and candidate_match.playlist_metadata:
+                    label = strip_cosmetic_version_labels(label)
+                if label and (has_bad_marker(label, title)
+                              or prefer_uncensored and has_censored_label(label, title)):
+                    state.setdefault("metadata_conflict", "version_label_conflict")
                     continue  # в тексте ссылки уже видно slowed/remix/live — страницу не открываем
                 rr, _why = _get(session, url)
                 fetched += 1
                 if rr is None or rr.status_code != 200:
-                    if rr is not None and rr.status_code in {403, 429}:
-                        state["temporary_issue"] = f"http_{rr.status_code}"
-                    elif _why:
-                        state["temporary_issue"] = "timeout" if "timeout" in _why.lower() else "network"
+                    _remember_request_issue(state, rr, _why)
                     continue
                 seen.add(key)
                 if candidate_match and rr.url and candidate_url_key(rr.url) != key:
@@ -601,7 +652,9 @@ def _iter_matches(session: requests.Session, artist: str, title: str, state: dic
                         continue
                     seen.add(resolved)
                 headline = _page_signature(rr.text, with_description=False)
-                if has_bad_marker(headline, title) or prefer_uncensored and has_censored_label(headline, title):
+                label = strip_cosmetic_version_labels(headline) if candidate_match and candidate_match.playlist_metadata else headline
+                if has_bad_marker(label, title) or prefer_uncensored and has_censored_label(label, title):
+                    state.setdefault("metadata_conflict", "version_label_conflict")
                     logger.info("[Hitmo] track=%s stage=metadata reason=version_label_conflict url=%s candidate=%r",
                                 getattr(candidate_match, "diagnostic_id", None), url, headline)
                     continue
@@ -612,17 +665,27 @@ def _iter_matches(session: requests.Session, artist: str, title: str, state: dic
                     logger.info(f"[Hitmo] Совпадение: {sig[:90]} -> {url}")
                     yield url, rr.text
                 elif exact:
+                    remember_conflict(reason, headline, url)
                     mark("hitmo_rejected_before_download")
                     logger.info("[Hitmo] track=%s stage=metadata reason=%s url=%s candidate=%r",
                                 candidate_match.diagnostic_id, reason, url, headline)
             break  # зеркало живое — другие зеркала для этого запроса не нужны
 
         if not responded:
-            state["status"] = "not_found" if reached else "network"
+            state["status"] = "network"
             return  # все зеркала легли — следующие варианты запроса бессмысленны
         time.sleep(random.uniform(0.3, 0.8))
 
     state["status"] = "not_found" if reached else "network"
+
+
+def _remember_request_issue(state, response, issue):
+    if response is not None and (response.status_code in {403, 429} or 500 <= response.status_code < 600):
+        issue = f"http_{response.status_code}"
+    if _is_network_issue(issue) or issue in {"http_403", "http_429"}:
+        previous = state.get("temporary_issue")
+        if _is_network_issue(issue) or not _is_network_issue(previous):
+            state["temporary_issue"] = issue
 
 
 def _mp3_from_page(page: str, base_url: str) -> Optional[str]:
@@ -682,7 +745,7 @@ def _embed_hitmo_cover(session: requests.Session, page: str, dest: Path) -> None
 
 @contextmanager
 def _open_mp3(session: requests.Session, url: str, guard_redirects: bool, *, bounded=False):
-    options = dict(headers=HEADERS, timeout=(5, 12) if bounded else (8, 120), stream=True, verify=False)
+    options = dict(headers=HEADERS, timeout=(5, 90), stream=True, verify=False)
     if not guard_redirects:
         with session.get(url, **options) as response:
             yield response
@@ -708,6 +771,12 @@ def _download_candidate(
     *, embed_provider_cover=True, bounded=False,
 ) -> tuple[bool, Optional[str]]:
     """Качает mp3 одного кандидата. -> (успех, err): err = 'error' | 'wrong_version'."""
+    started = time.monotonic()
+    received = 0
+    first_chunk = None
+    expected = None
+    transfer_finished = None
+    stage = "resolve_url"
     try:
         mp3_url = _mp3_from_page(page, track_url)
         if not mp3_url:
@@ -715,17 +784,35 @@ def _download_candidate(
             return False, "error"
 
         logger.info(f"[Hitmo] Скачиваю: {mp3_url}")
-        deadline = time.monotonic() + 35
+        started = time.monotonic()
+        stage = "response_headers"
         with measure("hitmo_transfer"), _open_mp3(session, mp3_url, prefer_uncensored, bounded=bounded) as resp:
             resp.raise_for_status()
+            if bounded:
+                length = resp.headers.get("Content-Length", "")
+                if length.isascii() and length.isdecimal() and not resp.headers.get("Content-Encoding"):
+                    expected = int(length)
+                    if expected > MAX_AUDIO_BYTES:
+                        raise ValueError("Hitmo audio download size limit")
+            stage = "first_body_chunk"
             with open(dest, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=8192):
-                    if bounded and time.monotonic() > deadline:
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    elapsed = time.monotonic() - started
+                    if first_chunk is None:
+                        first_chunk = elapsed
+                    stage = "response_body"
+                    if bounded and received > MAX_AUDIO_BYTES:
+                        raise ValueError("Hitmo audio download size limit")
+                    if bounded and elapsed > HITMO_TRANSFER_BUDGET:
+                        stage = "body_deadline"
                         raise TimeoutError("Hitmo audio download deadline")
-                    if chunk:
-                        f.write(chunk)
-                        if bounded and f.tell() > MAX_AUDIO_BYTES:
-                            raise ValueError("Hitmo audio download size limit")
+                    f.write(chunk)
+
+        transfer_finished = time.monotonic()
+        stage = "body_complete"
 
         if not dest.exists() or dest.stat().st_size < 50_000:
             logger.warning(f"[Hitmo] Файл слишком маленький или пустой: {dest}")
@@ -753,17 +840,45 @@ def _download_candidate(
         response = getattr(e, "response", None)
         if response is not None and response.status_code in {403, 429}:
             return False, f"http_{response.status_code}"
-        if isinstance(e, (TimeoutError, requests.exceptions.Timeout)) or "timed out" in str(e).lower():
-            return False, "timeout"
-        if isinstance(e, requests.exceptions.ConnectionError):
-            return False, "network"
-        return False, "error"
+        return False, _network_issue(e) or "error"
+    finally:
+        if bounded and stage != "resolve_url":
+            elapsed = (transfer_finished if transfer_finished is not None else time.monotonic()) - started
+            logger.info("[Hitmo] transfer stage=%s first_chunk_s=%s bytes=%d expected_bytes=%s "
+                        "elapsed_s=%.3f kbps=%.1f url=%s", stage,
+                        round(first_chunk, 3) if first_chunk is not None else None,
+                        received, expected, elapsed, received * 0.008 / max(elapsed, 0.001), track_url)
 
 
 def _sync_download_from_hitmo(
     artist: str, title: str, uploads_dir: Path, duration: int = 0, prefer_uncensored=False, candidate_match=None,
     embed_provider_cover=True,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    if not hitmo_breaker.can_execute():
+        record_hitmo_event("hitmo_circuit_breaker_blocks")
+        return None, "circuit_breaker_open", None
+
+    try:
+        result = _download_hitmo(artist, title, uploads_dir, duration, prefer_uncensored,
+                                 candidate_match, embed_provider_cover)
+    except BaseException as error:
+        if _network_issue(error):
+            hitmo_breaker.record_failure()
+        else:
+            hitmo_breaker.record_neutral()
+        raise
+    path, issue, _ = result
+    if path or issue in {"not_found", "wrong_version", "base_version_available",
+                         "version_label_conflict", "extra_artists"}:
+        hitmo_breaker.record_success()
+    elif _is_network_issue(issue):
+        hitmo_breaker.record_failure()
+    else:
+        hitmo_breaker.record_neutral()
+    return result
+
+
+def _download_hitmo(artist, title, uploads_dir, duration, prefer_uncensored, candidate_match, embed_provider_cover):
     """Синхронная функция — вызывается из asyncio.to_thread."""
     uploads_dir.mkdir(parents=True, exist_ok=True)
 
@@ -787,6 +902,7 @@ def _sync_download_from_hitmo(
                 rejected_key = rejected_candidate_key("hitmo", candidate_url_key(track_url), candidate_match)
                 if catalog_state().read(rejected_key):
                     mark("candidate_rejection_cache_hit")
+                    wrong += 1
                     continue
             tried += 1
             download_started = time.monotonic()
@@ -841,20 +957,32 @@ def _sync_download_from_hitmo(
         try: staging.unlink(missing_ok=True)
         except Exception: pass
         if best is None:
-            return None, "network" if candidate_match and candidate_match.confirmed_only else "error", None
+            return None, _network_issue(e) or "error", None
+    finally:
+        session.close()
 
     if best is not None:
         score, url = best
         candidate_match.confirmed = not score[0]
         return str(dest), None, url
 
-    if candidate_match and candidate_match.confirmed_only and (temporary_issue or state.get("temporary_issue")):
-        return None, temporary_issue or state["temporary_issue"], None
+    search_issue = state.get("temporary_issue")
+    if temporary_issue or search_issue:
+        issue = search_issue if _is_network_issue(search_issue) and not _is_network_issue(temporary_issue) else (
+            temporary_issue or search_issue
+        )
+        return None, issue, None
     if tried == 0:
         if state.get("status") == "network":
             # Раньше это тоже превращалось в "Не найдено" — теперь отличаем блокировку от отсутствия трека
             logger.warning(f"[Hitmo] Сайт недоступен/блокирует запросы: {artist} - {title}")
-            return None, "network" if candidate_match and candidate_match.confirmed_only else "error", None
+            return None, "unavailable", None
+        if wrong:
+            return None, "wrong_version", None
+        if base_url := state.get("base_version_url"):
+            return None, "base_version_available", base_url
+        if conflict := state.get("metadata_conflict"):
+            return None, conflict, None
         logger.info(f"[Hitmo] Не найдено: {artist} - {title}")
         return None, "not_found", None
 
